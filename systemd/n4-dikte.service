@@ -1,0 +1,20 @@
+[Unit]
+Description=n4-dikte: push-to-talk dictation (whisper -> types into the focused window)
+PartOf=graphical-session.target
+After=graphical-session.target ydotoold.service
+Wants=ydotoold.service
+
+[Service]
+Type=simple
+# Optional settings (N4_DIKTE_URL, ...): copy n4-dikte.env.example there.
+EnvironmentFile=-%h/.config/n4-dikte/env
+ExecStart=%h/.local/bin/n4-dikte daemon
+# kglobalaccel keeps a registration grabbed after its process dies: release our keys even after a crash.
+ExecStopPost=-/usr/bin/gdbus call --session -d org.kde.kglobalaccel -o /kglobalaccel -m org.kde.KGlobalAccel.setInactive "['n4-dikte','push-to-talk','','']"
+ExecStopPost=-/usr/bin/gdbus call --session -d org.kde.kglobalaccel -o /kglobalaccel -m org.kde.KGlobalAccel.setInactive "['n4-dikte','computer-pause','','']"
+Restart=on-failure
+RestartSec=3
+MemoryMax=300M
+
+[Install]
+WantedBy=graphical-session.target

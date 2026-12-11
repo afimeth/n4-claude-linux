@@ -1,0 +1,862 @@
+#!/usr/bin/python3
+"""n4-dikte — system-wide push-to-talk dictation for KDE Plasma (Wayland), Turkish-first.
+
+Hold the dictation shortcut, speak, release: the speech is transcribed by a whisper.cpp server
+(local or on a GPU node of your network, e.g. large-v3-turbo) and typed into whatever window has focus, through the active keyboard
+layout (new4-type: native keycodes, TR-Q safe, works in Claude Desktop, terminals, browsers).
+A short TAP latches recording on (hands-free); the next press stops it. Nothing is ever submitted:
+no Enter is sent, you review the text and press Enter yourself.
+
+The daemon registers its own KDE global shortcuts over D-Bus (kglobalaccel), so press AND release are
+seen (true push-to-talk), and you can rebind them in System Settings > Shortcuts > "n4-dikte":
+  push-to-talk     default Meta+Space        hold = dictate, double-tap = hands-free on/off
+  computer-pause   default Meta+Alt+Escape   kill switch for n4-computer (Claude computer use)
+Without KDE shortcuts (or inside apps that inhibit them) the evdev trigger still works: hold RIGHT CTRL to
+dictate, double-tap it for hands-free; triple Esc pauses Claude's computer use.
+
+Usage:  n4-dikte daemon                 run (the systemd user unit n4-dikte.service does this)
+        n4-dikte toggle|start|stop|cancel|status   control a running daemon
+        n4-dikte file <audio> [--lang tr|en|auto]  transcribe a file and print it (no typing)
+Env:    N4_DIKTE_URL (comma list; default http://127.0.0.1:8790)  N4_DIKTE_LANG (auto|tr|en)  N4_DIKTE_PROMPT
+        N4_DIKTE_SUFFIX (" ")  N4_DIKTE_VAD (1)  N4_DIKTE_SOURCE (pipewire source or sink:<name>; default = system default)
+        N4_DIKTE_KEY / N4_DIKTE_PAUSE_KEY (e.g. "Meta+Alt+Space")  N4_DIKTE_SOUNDS (1)
+        N4_DIKTE_DRY=1  (print instead of typing; for tests)
+"""
+import array, json, math, os, pathlib, re, shutil, signal, socket, struct, subprocess, sys, threading, time, urllib.error, urllib.parse, urllib.request, uuid, wave, io
+
+VERSION = '0.2.0'
+HOME = pathlib.Path.home()
+UID = os.getuid()
+RUNTIME = pathlib.Path(os.environ.get('XDG_RUNTIME_DIR') or f'/run/user/{UID}')
+os.environ.setdefault('XDG_RUNTIME_DIR', str(RUNTIME))
+os.environ.setdefault('DBUS_SESSION_BUS_ADDRESS', f'unix:path={RUNTIME}/bus')
+WORK = RUNTIME / 'n4-dikte'
+SOCK = RUNTIME / 'n4-dikte.sock'
+URLS = [u.strip().rstrip('/') for u in os.environ.get('N4_DIKTE_URL', 'http://127.0.0.1:8790').split(',') if u.strip()]
+URL = URLS[0]                                       # the one that answered last; tried first
+TYPOGRAPHY = os.environ.get('N4_DIKTE_TYPOGRAPHY', 'plain')   # plain: whisper's — – … “ ” ‘ ’ become - - ... " " ' '
+LANG = os.environ.get('N4_DIKTE_LANG', 'auto')       # auto: Turkish and English both right (+70 ms); falls back to tr
+PROMPT = os.environ.get('N4_DIKTE_PROMPT', 'New4, Claude, Claude Code, Codex, CachyOS, KDE, Plasma, Wayland, '
+                        'Tailscale, GitHub, commit, deploy.')
+SUFFIX = os.environ.get('N4_DIKTE_SUFFIX', ' ')
+SOURCE = os.environ.get('N4_DIKTE_SOURCE', '')
+SOUNDS = os.environ.get('N4_DIKTE_SOUNDS', '1') == '1'
+DRY = os.environ.get('N4_DIKTE_DRY') == '1'
+_HERE = pathlib.Path(os.path.realpath(__file__)).parent
+TYPER = os.environ.get('N4_DIKTE_TYPE') or str(next((p for p in (_HERE / 'n4-type-keycode', HOME / '.local/bin/n4-type-keycode', HOME / '.local/bin/new4-type') if p.exists()), HOME / '.local/bin/new4-type'))
+COMPUTER = os.environ.get('N4_DIKTE_COMPUTER', str(HOME / '.local/bin/n4-computer'))
+RATE = 16000
+HOLD_S = 0.30           # held at least this long = push-to-talk
+DOUBLE_TAP_S = 0.45     # two taps within this = hands-free (latched) dictation
+MIN_S = 0.4             # shorter recordings are ignored
+MAX_S = 300             # safety stop
+SILENCE_RMS = float(os.environ.get('N4_DIKTE_SILENCE_RMS', 0.0015))  # p95 of 30 ms frame RMS; ~ -56 dBFS = nothing said
+
+# whisper's classic Turkish/English hallucinations on silence or noise
+# subtitle-credit phrases whisper invents on silence: nobody dictates these
+HALLUCINATIONS = [r'altyaz[ıi]\s*:?\s*m\.?\s*k\.?', r'izledi[gğ]iniz i[cç]in te[sş]ekk[uü]r(ler| ederim)', r'abone olmay[ıi] unutmay[ıi]n',
+                  r'thank(s| you) for watching', r'subtitles? by', r'amara\.org', r'altyaz[ıi] (haz[ıi]rlayan|by)',
+                  r'terima kasih telah menonton', r'продолжение следует', r'sous-titres? .*', r'untertitel .*']
+# only without the VAD (silence then reaches whisper): these are also things people really say
+HALLUCINATIONS_NOVAD = [r'thank you']
+NOISE_TAGS = re.compile(r'\[[^\]]{0,40}\]|\((?:[^)]{0,30}(?:müzik|muzik|music|alkış|applause|gülüş|laugh|sessizlik|silence|noise|gürültü)[^)]{0,30})\)|\*[^*]{0,40}\*', re.I)
+
+
+def log(*a):
+    print('[n4-dikte]', *a, file=sys.stderr, flush=True)
+
+
+# ---------------------------------------------------------------- feedback
+class Feedback:
+    def __init__(self):
+        self.nid = None
+        self.beeps = {}
+        if SOUNDS:
+            WORK.mkdir(mode=0o700, parents=True, exist_ok=True)
+            for name, freqs in {'start': (660, 990), 'stop': (990, 660), 'err': (330, 250)}.items():
+                p = WORK / f'{name}.wav'
+                if not p.exists(): self._tone(p, freqs)
+                self.beeps[name] = p
+
+    @staticmethod
+    def _tone(path, freqs, dur=0.07, vol=0.25):
+        frames = array.array('h')
+        for f in freqs:
+            n = int(RATE * dur)
+            for i in range(n):
+                env = min(1.0, i / 200, (n - i) / 200)
+                frames.append(int(32767 * vol * env * math.sin(2 * math.pi * f * i / RATE)))
+        with wave.open(str(path), 'wb') as w:
+            w.setnchannels(1); w.setsampwidth(2); w.setframerate(RATE); w.writeframes(frames.tobytes())
+
+    def beep(self, name):
+        p = self.beeps.get(name)
+        if p:
+            subprocess.Popen(['pw-play', '--volume', '0.6', str(p)], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+
+    def notify(self, title, body='', icon='audio-input-microphone', timeout=0, urgency='normal'):
+        cmd = ['notify-send', '-a', 'n4-dikte', '-i', icon, '-u', urgency, '-t', str(timeout), '-p']
+        if self.nid: cmd += ['-r', str(self.nid)]
+        cmd += ['-h', 'string:x-kde-origin-name:n4-dikte', title] + ([body] if body else [])
+        try:
+            r = subprocess.run(cmd, capture_output=True, text=True, timeout=3)
+            if r.stdout.strip().isdigit(): self.nid = int(r.stdout.strip())
+        except (OSError, subprocess.TimeoutExpired):
+            pass
+
+    def done(self, title, body='', icon='dialog-ok', timeout=2500):
+        self.notify(title, body, icon, timeout, 'low'); self.nid = None
+
+
+# ---------------------------------------------------------------- audio
+class Recorder:
+    def __init__(self):
+        self.p = None; self.path = None; self.t0 = 0.0
+
+    def start(self):
+        WORK.mkdir(mode=0o700, parents=True, exist_ok=True)
+        self.path = WORK / f'rec-{uuid.uuid4().hex[:8]}.raw'
+        cmd = ['pw-record', '--raw', '--rate', str(RATE), '--channels', '1', '--format', 's16']
+        # N4_DIKTE_SOURCE: a PipeWire source name, or sink:<name> to record what plays into a sink (its monitor)
+        capture_sink = SOURCE.startswith('sink:')
+        if SOURCE: cmd += ['--target', SOURCE[5:] if capture_sink else SOURCE]
+        props = 'media.role = Communication node.description = "n4-dikte"' + (' stream.capture.sink = true' if capture_sink else '')
+        cmd += ['-P', '{ ' + props + ' }', str(self.path)]
+        self.p = subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
+        self.t0 = time.monotonic()
+
+    def stop(self):
+        """Stop recording; return (pcm bytes, seconds)."""
+        if not self.p: return b'', 0.0
+        dur = time.monotonic() - self.t0
+        try:
+            self.p.send_signal(signal.SIGINT); self.p.wait(2)
+        except subprocess.TimeoutExpired:
+            self.p.terminate()
+            try: self.p.wait(2)
+            except subprocess.TimeoutExpired: self.p.kill()
+        err = (self.p.stderr.read() or b'').decode(errors='replace').strip() if self.p.stderr else ''
+        self.p = None
+        try:
+            pcm = self.path.read_bytes()
+        except OSError:
+            pcm = b''
+        finally:
+            if self.path: self.path.unlink(missing_ok=True)
+        if not pcm and err: log('pw-record:', err[-300:])
+        return pcm, dur
+
+    @property
+    def active(self):
+        return self.p is not None
+
+
+def pcm_rms(pcm):
+    """Loudness of the speech part: 95th percentile of 30 ms frame RMS (robust to long pauses)."""
+    a = array.array('h'); a.frombytes(pcm[:len(pcm) // 2 * 2])
+    n = RATE * 30 // 1000
+    frames = [math.sqrt(sum(x * x for x in a[i:i + n]) / n) / 32768 for i in range(0, len(a) - n + 1, n)]
+    if not frames: return 0.0
+    frames.sort()
+    return frames[min(len(frames) - 1, int(len(frames) * 0.95))]
+
+
+def wav_bytes(pcm):
+    buf = io.BytesIO()
+    with wave.open(buf, 'wb') as w:
+        w.setnchannels(1); w.setsampwidth(2); w.setframerate(RATE); w.writeframes(pcm)
+    return buf.getvalue()
+
+
+# ---------------------------------------------------------------- whisper
+# Measured on the workstation (2026-12-08): POST /inference multipart only; GET /health does not warm the model, a real (silent)
+# inference does; language=auto handles tr+en (forcing tr on English is 4-6x slower); the prompt fixes jargon
+# (11/11 terms vs 7/11); with -vm on the server, vad=true returns empty text for silence/noise.
+VAD = {'on': os.environ.get('N4_DIKTE_VAD', '1') == '1'}
+
+
+def _multipart(fields, wav):
+    boundary = '----n4dikte' + uuid.uuid4().hex
+    body = io.BytesIO()
+    for k, v in fields.items():
+        body.write(f'--{boundary}\r\nContent-Disposition: form-data; name="{k}"\r\n\r\n{v}\r\n'.encode())
+    body.write(f'--{boundary}\r\nContent-Disposition: form-data; name="file"; filename="dikte.wav"\r\nContent-Type: audio/wav\r\n\r\n'.encode())
+    body.write(wav); body.write(f'\r\n--{boundary}--\r\n'.encode())
+    return body.getvalue(), f'multipart/form-data; boundary={boundary}'
+
+
+def _reachable(url, t=1.5):
+    u = urllib.parse.urlsplit(url)
+    try:
+        with socket.create_connection((u.hostname, u.port or 80), timeout=t): return True
+    except OSError:
+        return False
+
+
+def _post(fields, wav, timeout):
+    """POST to the first whisper address that accepts a connection, the last good one first. Only connecting is
+    retried elsewhere: once a server has the audio, its errors and timeouts are final (no double transcription)."""
+    global URL
+    data, ctype = _multipart(fields, wav)
+    order = [URL] + [u for u in URLS if u != URL]
+    for i, url in enumerate(order):
+        if i + 1 < len(order) and not _reachable(url):
+            log(f'whisper at {url} unreachable; trying {order[i + 1]}')
+            continue
+        req = urllib.request.Request(url + '/inference', data=data, method='POST', headers={'Content-Type': ctype})
+        with urllib.request.urlopen(req, timeout=timeout) as r:
+            body = r.read().decode('utf-8', 'replace')
+        URL = url
+        return body
+    raise RuntimeError('no whisper address answered')
+
+
+def prewarm():
+    """Fire-and-forget: wakes the socket-activated server and pages the model back in while the owner is still talking."""
+    def go():
+        try:
+            _post({'language': 'tr', 'response_format': 'json', 'temperature_inc': '0'}, wav_bytes(bytes(RATE * 2)), 120)
+        except Exception as e:
+            log('prewarm:', e)
+    threading.Thread(target=go, daemon=True).start()
+
+
+def transcribe(wav, lang=LANG, prompt=PROMPT, timeout=120):
+    """-> (text, detected language)."""
+    fields = {'language': lang or 'auto', 'response_format': 'verbose_json', 'no_language_probabilities': 'true',
+              'suppress_nst': 'true'}
+    if prompt: fields['prompt'] = prompt
+    if VAD['on']: fields['vad'] = 'true'
+    try:
+        raw = _post(fields, wav, timeout)
+    except urllib.error.HTTPError as e:
+        if e.code == 500 and VAD['on']:                       # server started without -vm: VAD unavailable
+            log('whisper VAD unavailable, continuing without it'); VAD['on'] = False
+            return transcribe(wav, lang, prompt, timeout)
+        raise RuntimeError(f'whisper HTTP {e.code}')
+    try:
+        data = json.loads(raw)
+    except ValueError:
+        return raw.strip(), None
+    if isinstance(data, dict) and data.get('error'): raise RuntimeError(f'whisper: {data["error"]}')
+    text = data.get('text') if isinstance(data, dict) else str(data)
+    if not text and isinstance(data, dict) and data.get('segments'):
+        text = ' '.join(sg.get('text', '') for sg in data['segments'])
+    detected = (data.get('language') or data.get('detected_language')) if isinstance(data, dict) else None
+    if (lang or 'auto') == 'auto' and text and text.strip() and detected and detected not in ('turkish', 'english', 'tr', 'en'):
+        log(f'detected {detected}; retrying as Turkish')
+        return transcribe(wav, 'tr', prompt, timeout)
+    return text or '', detected
+
+
+def clean(text):
+    t = NOISE_TAGS.sub(' ', text or '')
+    t = re.sub(r'\s+', ' ', t).strip()
+    bare = re.sub(r'[\s.!?,;:…-]+', ' ', t.lower().replace('\u0307', '')).strip()   # 'İ'.lower() = 'i' + U+0307
+    for pat in HALLUCINATIONS + ([] if VAD['on'] else HALLUCINATIONS_NOVAD):
+        if re.fullmatch(r'(?:' + pat + r'\s*)+', bare): return ''
+    t = re.sub(r'^[-–—]+\s*', '', t)
+    if not re.search(r'\w', t): return ''                    # punctuation only ('.', '...') = nothing said
+    if not VAD['on']:
+        # without the VAD, noise comes back as counting or leaked prompt words; with it, a lone "Codex" or "3 2 1" is speech
+        words = set(re.findall(r'\w+', bare))
+        vocab = set(re.findall(r'\w+', PROMPT.lower())) | {w.lower() for w in re.findall(r'[A-Z][a-z]+|[A-Z]+(?![a-z])', PROMPT)}
+        if words and all(w.isdigit() or w in vocab for w in words): return ''
+    return t
+
+
+# ---------------------------------------------------------------- typing
+MODIFIER_CODES = {29, 97, 42, 54, 56, 100, 125, 126}
+EVDEV = None          # the running EvdevHotkeys (knows which physical keys are down)
+
+
+def wait_modifiers_up(timeout=3.0):
+    """KDE emits Released on the FIRST key-up of a combo, so Meta may still be held: typing then would fire Meta+<char>
+    shortcuts. Wait until no physical modifier (and not the evdev trigger) is down."""
+    end = time.monotonic() + timeout
+    if EVDEV is None:
+        time.sleep(0.25); return True
+    while time.monotonic() < end:
+        if not (EVDEV.down & MODIFIER_CODES) and not EVDEV.trigger_down: return True
+        time.sleep(0.03)
+    return False
+
+
+TYPO = {'—': '-', '–': '-', '−': '-', '…': '...', '“': '"', '”': '"', '„': '"', '«': '"', '»': '"',
+        '‘': "'", '’': "'", '\u00a0': ' ', '\u202f': ' '}
+_engine = {'c': None, 'failed': False}
+
+
+def typing_engine():
+    """n4-computer's Computer, loaded in-process: its own uinput keyboard (created once, released if we die),
+    keymap-exact native keys, and clipboard + Shift+Insert only for characters the layout lacks."""
+    if _engine['c'] is None and not _engine['failed']:
+        try:
+            import importlib.machinery, importlib.util
+            loader = importlib.machinery.SourceFileLoader('n4_computer', COMPUTER)
+            mod = importlib.util.module_from_spec(importlib.util.spec_from_loader('n4_computer', loader))
+            loader.exec_module(mod)
+            mod.KEY_DEVICE_NAME = 'n4-dikte keyboard'      # distinct from n4-computer's, so each sees the other's keys
+            _engine['c'] = mod.Computer(watch_pause=False)
+            _engine['mod'] = mod
+        except Exception as e:
+            _engine['failed'] = True
+            log(f'typing engine from {COMPUTER} unavailable ({e}); using {TYPER}')
+    return _engine['c']
+
+
+class _Cancelled(Exception):
+    pass
+
+
+class KeptOnClipboard(Exception):
+    """Typing stopped; the text that was not typed is on the clipboard."""
+
+
+def to_clipboard(text):
+    try: subprocess.run(['wl-copy'], input=text.encode(), timeout=3, check=True); return True
+    except (OSError, subprocess.SubprocessError): return False
+
+
+def active_window_id():
+    if DRY: return None
+    kd = shutil.which('kdotool') or next((str(p) for p in (HOME / '.cargo/bin/kdotool', pathlib.Path('/usr/bin/kdotool')) if p.exists()), None)
+    if not kd: return None
+    try:
+        r = subprocess.run([kd, 'getactivewindow'], capture_output=True, text=True, timeout=3,
+                           env={**os.environ, 'KDE_SESSION_VERSION': '6'})
+        wid = r.stdout.strip().splitlines()[0] if r.returncode == 0 and r.stdout.strip() else ''
+        return wid if wid.startswith('{') else None
+    except (OSError, subprocess.SubprocessError, IndexError):
+        return None
+
+
+def keyboard_touched():
+    """A person pressed a key on a real keyboard while we type: stop before our keys turn into their shortcuts."""
+    return EVDEV is not None and (bool(EVDEV.down) or EVDEV.trigger_down)
+
+
+def typing_lock(timeout=10.0):
+    """Shared with n4-computer (and New4 Fabric moves): dictation and Claude never type into the seat at once."""
+    import fcntl
+    f = open(RUNTIME / 'new4-pointer.lock', 'a')
+    end = time.monotonic() + timeout
+    while True:
+        try:
+            fcntl.flock(f, fcntl.LOCK_EX | fcntl.LOCK_NB); return f
+        except BlockingIOError:
+            if time.monotonic() > end: f.close(); raise RuntimeError('the keyboard is busy (Claude computer use is acting)')
+            time.sleep(0.05)
+
+
+def type_text(text):
+    if TYPOGRAPHY == 'plain': text = ''.join(TYPO.get(c, c) for c in text)
+    if not wait_modifiers_up():
+        to_clipboard(text); raise KeptOnClipboard('a key is still held')
+    if EVDEV is None or not EVDEV.devs:     # no keyboard readable: give a Meta still held from Meta+Space time to come up
+        time.sleep(float(os.environ.get('N4_DIKTE_BLIND_DELAY_MS', 500)) / 1000)
+    if DRY:
+        print(json.dumps({'dry_type': text}, ensure_ascii=False), flush=True); return 'dry'
+    eng = typing_engine()
+    if eng is not None:
+        lock = typing_lock()
+        try:
+            chunks = re.findall(r'\S+\s*|\s+', text)            # word by word: an interruption keeps the rest intact
+            methods = set()
+            for i, chunk in enumerate(chunks):
+                try:
+                    methods |= set(eng.type_text(chunk, abort=keyboard_touched))
+                except _engine['mod'].Interrupted:
+                    rest = ''.join(chunks[i:])
+                    to_clipboard(rest)
+                    raise KeptOnClipboard('a key was pressed while typing')
+            return '+'.join(sorted(methods))
+        finally:
+            lock.close()
+    py = [sys.executable] if b'python' in open(TYPER, 'rb').readline() else []
+    r = subprocess.run(py + [TYPER], input=text.encode(), capture_output=True, timeout=30 + len(text) * 0.05)
+    if r.returncode == 0: return 'native-keycode'
+    try: err = json.loads(r.stderr.decode().strip().splitlines()[-1])
+    except (ValueError, IndexError): err = {'error': 'unknown', 'message': r.stderr.decode()[-200:]}
+    if r.returncode == 3 and err.get('error') == 'unsupported_char':
+        r2 = subprocess.run(py + [TYPER], input=text.encode(), env={**os.environ, 'NEW4_TYPE_MODE': 'paste'}, capture_output=True, timeout=30)
+        if r2.returncode == 0: return 'paste'
+    raise RuntimeError(err.get('message') or err.get('error') or f'new4-type rc={r.returncode}')
+
+
+# ---------------------------------------------------------------- the dictation state machine
+class Dikte:
+    """One state machine for every trigger (evdev key, KDE shortcut, control socket).
+    press  -> recording starts at once (nothing lost), silently; after HOLD_S still held -> beep + "dinliyorum"
+    release after >= HOLD_S                -> transcribe + type
+    release before HOLD_S (tap)            -> discarded; a second tap within DOUBLE_TAP_S -> hands-free (latched)
+    any other key while held (a chord)     -> discarded (it was e.g. RightCtrl+C)
+    press+release while latched            -> transcribe + type"""
+
+    def __init__(self):
+        self.lock = threading.RLock()
+        self.rec = Recorder()
+        self.fb = Feedback()
+        self.state = 'idle'          # idle | recording | latched | transcribing
+        self.press_t = None          # monotonic time of the current trigger press
+        self.announced = False       # start beep/notification already given for this recording
+        self.last_tap = 0.0
+        self.last = {}
+
+    # ---- trigger events
+    def ptt_press(self):
+        with self.lock:
+            now = time.monotonic()
+            self.press_t = now
+            if self.state == 'idle':
+                self._begin(silent=True)
+                threading.Timer(HOLD_S, self._announce_if_held, args=(now,)).start()
+
+    def _announce_if_held(self, t):
+        with self.lock:
+            if self.press_t == t and self.state == 'recording' and not self.announced:
+                self.announced = True
+                prewarm()                                   # a real hold: wake whisper now, not on every Right Ctrl+C
+                self.fb.beep('start'); self.fb.notify('🎙 Dinliyorum…', 'Bırakınca yazacağım', timeout=0)
+
+    def ptt_release(self):
+        with self.lock:
+            if self.press_t is None: return
+            now = time.monotonic(); held = now - self.press_t; self.press_t = None
+            if self.state == 'latched':
+                self._finish()
+                return
+            if self.state != 'recording': return
+            if held >= HOLD_S:
+                self._finish(); return
+            self._discard()                                     # a tap
+            if now - self.last_tap < DOUBLE_TAP_S:
+                self.last_tap = 0.0
+                self._begin(silent=False, latched=True)
+            else:
+                self.last_tap = now
+
+    def ptt_abort(self):
+        """Another key went down while the trigger was held: it was a keyboard shortcut, not dictation."""
+        with self.lock:
+            if self.press_t is None or self.state != 'recording': return
+            self.press_t = None
+            was = self.announced
+            self._discard()
+            if was: self.fb.done('Dikte iptal (kısayol algılandı)', icon='dialog-cancel', timeout=1500)
+
+    # ---- control-socket commands
+    def toggle(self):
+        with self.lock:
+            if self.state == 'idle': self._begin(silent=False, latched=True)
+            elif self.state in ('recording', 'latched'): self._finish()
+
+    def cancel(self):
+        with self.lock:
+            if self.rec.active:
+                self._discard(); self.fb.beep('err'); self.fb.done('Dikte iptal', icon='dialog-cancel')
+            elif self.state == 'transcribing':              # not once typing started ('typing'): keys stop that
+                self.cancelled = self.gen                   # the transcript is dropped when whisper answers
+                self.fb.beep('err'); self.fb.done('Dikte iptal', icon='dialog-cancel')
+
+    # ---- internals
+    def _begin(self, silent=False, latched=False):
+        if not silent: prewarm()
+        try:
+            self.rec.start()
+        except OSError as e:
+            self.fb.beep('err'); self.fb.done('Dikte başlamadı', str(e), 'dialog-error', 5000); return
+        self.state = 'latched' if latched else 'recording'
+        self.announced = not silent
+        if not silent:
+            self.fb.beep('start')
+            if latched: self.fb.notify('🎙 Dikte açık (eller serbest)', 'Bitirmek için tetik tuşuna bir kez bas', timeout=0)
+            else: self.fb.notify('🎙 Dinliyorum…', 'Bırakınca yazacağım', timeout=0)
+        threading.Thread(target=self._watchdog, args=(self.rec.t0,), daemon=True).start()
+
+    def _discard(self):
+        if self.rec.active: self.rec.stop()
+        self.state = 'idle'; self.announced = False
+        if self.fb.nid: self.fb.done('Dikte kapandı', icon='dialog-cancel', timeout=800)
+
+    def _watchdog(self, t0):
+        time.sleep(MAX_S)
+        with self.lock:
+            # the release never came (or hands-free ran too long): transcribe, but onto the clipboard, never typed blind
+            if self.rec.active and self.rec.t0 == t0: self._finish(clipboard_only=True)
+
+    def _finish(self, clipboard_only=False):
+        pcm, dur = self.rec.stop()
+        self.press_t = None; self.announced = False
+        self.fb.beep('stop')
+        if dur < MIN_S or len(pcm) < RATE * 2 * MIN_S:
+            self.state = 'idle'; self.fb.done('Dikte: çok kısa', icon='dialog-information', timeout=1500); return
+        rms = pcm_rms(pcm)
+        if rms < SILENCE_RMS:
+            self.state = 'idle'; self.fb.done('Dikte: ses algılanmadı', f'mikrofon seviyesi çok düşük ({rms:.4f})', 'audio-input-microphone-muted', 3000); return
+        self.state = 'transcribing'
+        self.gen = getattr(self, 'gen', 0) + 1
+        self.fb.notify('✍️ Yazıya dökülüyor…', f'{dur:.1f} sn ses' + (' · Esc: iptal' if EVDEV and EVDEV.devs else ''),
+                       'document-edit', 0)
+        threading.Thread(target=self._transcribe_and_type, args=(pcm, dur, rms, self.gen, clipboard_only), daemon=True).start()
+
+    def _transcribe_and_type(self, pcm, dur, rms, gen, clipboard_only):
+        win_at_release = active_window_id()          # first thing, outside the lock: the window you talked to
+        t0 = time.monotonic(); text = ''; method = None; err = None
+        try:
+            raw, detected = transcribe(wav_bytes(pcm))
+            text = clean(raw)
+            t1 = time.monotonic()
+            preview = text if len(text) <= 120 else text[:117] + '…'
+            if getattr(self, 'cancelled', None) == gen:
+                method = 'cancelled'
+            elif not text:
+                self.fb.done('Dikte: anlaşılır konuşma yok', icon='dialog-information', timeout=2000)
+            elif clipboard_only or (win_at_release and active_window_id() not in (None, win_at_release)):
+                # too long a recording, or the focus moved while whisper worked: never type into a window you left
+                method = 'clipboard' if to_clipboard(text) else 'lost'
+                self.fb.done('📋 Metin panoda', ('Süre sınırı doldu. ' if clipboard_only else 'Pencere değişti. ') + preview,
+                             'edit-paste', 6000)
+            else:
+                with self.lock:
+                    if getattr(self, 'cancelled', None) == gen: text = ''
+                    self.state = 'typing'
+                if not text: raise _Cancelled()
+                try:
+                    method = type_text(text + SUFFIX)
+                    self.fb.done('✓ Yazıldı', preview, 'dialog-ok', 2500)
+                except KeptOnClipboard as e:
+                    method = 'clipboard'; err = str(e)
+                    self.fb.beep('err'); self.fb.done('📋 Yazma durdu, kalan metin panoda', f'({e}) {preview}', 'edit-paste', 6000)
+                except Exception as e:
+                    method = 'clipboard' if to_clipboard(text) else 'lost'; err = str(e)
+                    self.fb.beep('err'); self.fb.done('Yazılamadı: metin panoda', f'{str(e)[:120]}', 'dialog-error', 6000)
+            log(f'dictated {dur:.1f}s rms={rms:.4f} whisper={round((t1 - t0) * 1000)}ms chars={len(text)} via={method}')
+        except _Cancelled:
+            method = 'cancelled'
+        except Exception as e:
+            err = str(e)
+            log('error:', err)
+            self.fb.beep('err'); self.fb.done('Dikte hatası', err[:200], 'dialog-error', 6000)
+        finally:
+            with self.lock:
+                self.state = 'idle'
+                self.last = {'at': time.time(), 'seconds': round(dur, 2), 'chars': len(text), 'method': method, 'error': err,
+                             'ms': round((time.monotonic() - t0) * 1000)}
+
+    def status(self):
+        with self.lock:
+            return {'state': self.state, 'last': self.last, 'url': URL, 'lang': LANG, 'version': VERSION}
+
+
+# ---------------------------------------------------------------- KDE global shortcuts (kglobalaccel over D-Bus)
+QT_MOD = {'meta': 0x10000000, 'super': 0x10000000, 'win': 0x10000000, 'alt': 0x08000000, 'ctrl': 0x04000000,
+          'control': 0x04000000, 'shift': 0x02000000}
+QT_KEY = {'space': 0x20, 'escape': 0x01000000, 'esc': 0x01000000, 'tab': 0x01000001, 'backspace': 0x01000003,
+          'return': 0x01000004, 'enter': 0x01000005, 'insert': 0x01000006, 'delete': 0x01000007, 'pause': 0x01000008,
+          'print': 0x01000009, 'home': 0x01000010, 'end': 0x01000011, 'scrolllock': 0x01000026, 'scroll_lock': 0x01000026,
+          'menu': 0x01000055}
+QT_KEY.update({f'f{i}': 0x01000030 + i - 1 for i in range(1, 36)})
+
+
+def qt_keycode(spec):
+    """'Meta+Alt+Space' -> Qt int (modifiers | key)."""
+    code = 0
+    parts = [p.strip() for p in spec.split('+') if p.strip()]
+    for p in parts[:-1]:
+        m = QT_MOD.get(p.lower())
+        if m is None: raise ValueError(f'unknown modifier {p}')
+        code |= m
+    k = parts[-1]
+    if k.lower() in QT_KEY: return code | QT_KEY[k.lower()]
+    if len(k) == 1 and k.isascii() and (k.isalnum() or k in '`-=[];\',./\\'): return code | ord(k.upper())
+    raise ValueError(f'unknown key {k}')
+
+
+class Hotkeys:
+    """KDE global shortcuts through kglobalaccel (in kwin_wayland on Plasma 6). Validated on Plasma 6.8.3:
+    doRegister(as) + setShortcutKeys(as, a(ai), u) [IsDefault=8, then SetPresent=2: a stored user binding wins],
+    signals globalShortcutPressed/Released(s, s, x) on /component/<name>. Registrations outlive their process,
+    so deactivate() (setInactive) runs on exit; the unit's ExecStopPost repeats it for crashes."""
+    COMPONENT = 'n4-dikte'
+    IS_DEFAULT, SET_PRESENT = 8, 2
+
+    def __init__(self, dikte, bindings):
+        import gi
+        gi.require_version('Gio', '2.0')
+        from gi.repository import Gio, GLib
+        self.Gio, self.GLib = Gio, GLib
+        self.bus = Gio.bus_get_sync(Gio.BusType.SESSION)
+        self.dikte = dikte
+        self.bindings = bindings          # {actionUnique: (friendly, default spec, on_press, on_release)}
+        self.subs = []
+        self.active = {}
+
+    def _call(self, method, sig, args, reply=None, path='/kglobalaccel', iface='org.kde.KGlobalAccel'):
+        v = self.bus.call_sync('org.kde.kglobalaccel', path, iface, method, self.GLib.Variant(sig, args) if sig else None,
+                               self.GLib.VariantType(reply) if reply else None, self.Gio.DBusCallFlags.NONE, 5000, None)
+        return v.unpack() if v is not None else None
+
+    def _aid(self, action):
+        return [self.COMPONENT, action, 'n4-dikte', self.bindings[action][0]]
+
+    def unsubscribe(self):
+        for sid in self.subs:
+            try: self.bus.signal_unsubscribe(sid)
+            except Exception: pass
+        self.subs = []
+
+    def register(self):
+        self.unsubscribe()
+        for action, (friendly, spec, _, _) in self.bindings.items():
+            aid = self._aid(action)
+            keys = [([qt_keycode(spec), 0, 0, 0],)] if spec else []
+            self._call('doRegister', '(as)', (aid,))
+            self._call('setShortcutKeys', '(asa(ai)u)', (aid, keys, self.IS_DEFAULT), '(a(ai))')
+            got = self._call('setShortcutKeys', '(asa(ai)u)', (aid, keys, self.SET_PRESENT), '(a(ai))')[0]
+            # reply a(ai): one 1-tuple per key sequence, holding the 4 Qt key ints
+            self.active[action] = [hex(seq[0][0]) for seq in got if seq and seq[0] and seq[0][0]]
+            log(f'shortcut {action}: default {spec} -> active {self.active[action] or "NONE (key taken?)"}')
+        path = self._call('getComponent', '(s)', (self.COMPONENT,), '(o)')[0]
+        for sig, idx in (('globalShortcutPressed', 2), ('globalShortcutReleased', 3)):
+            self.subs.append(self.bus.signal_subscribe('org.kde.kglobalaccel', 'org.kde.kglobalaccel.Component', sig, path, None,
+                                                       self.Gio.DBusSignalFlags.NONE, self._on_signal, idx))
+
+    def deactivate(self):
+        for action in self.bindings:
+            try: self._call('setInactive', '(as)', (self._aid(action),))
+            except Exception: pass
+        self.unsubscribe()
+
+    def _on_signal(self, conn, sender, path, iface, signal_name, params, idx):
+        comp, action, _ts = params.unpack()
+        if comp != self.COMPONENT or action not in self.bindings: return
+        handler = self.bindings[action][idx]
+        if handler: threading.Thread(target=handler, daemon=True).start()
+
+
+# ---------------------------------------------------------------- evdev trigger (works without KWin/kglobalaccel)
+class EvdevHotkeys:
+    """Reads the physical keyboards directly (uaccess ACLs give the seat user read access; nothing is grabbed,
+    keys still reach the apps). Trigger = a lone key that types nothing (default Right Ctrl):
+    hold = talk, double-tap = hands-free, any other key while held = it was a shortcut -> discarded.
+    Triple Esc within 1.2 s pauses n4-computer if Claude drove the desktop in the last 2 minutes."""
+    EXCLUDE = ('ydotoold virtual device', 'n4-computer pointer', 'n4-computer keyboard', 'n4-dikte keyboard')  # ours
+
+    def __init__(self, dikte, key_name):
+        from evdev import ecodes
+        self.ec = ecodes
+        self.key = ecodes.ecodes[key_name]
+        self.dikte = dikte
+        self.devs = {}
+        self.down = set()
+        self.trigger_down = False
+        self.chord = False
+        self.esc = []
+        self.next_scan = 0.0
+        self.warned = False
+
+    @staticmethod
+    def readable_nodes():
+        # NOT evdev.list_devices(): that one also demands write access, and reading is all a listener needs
+        return sorted(str(p) for p in pathlib.Path('/dev/input').glob('event*') if os.access(p, os.R_OK))
+
+    @staticmethod
+    def open_ro(path):
+        from evdev import InputDevice
+        try: return InputDevice(path, read_only=True)
+        except TypeError: return InputDevice(path)        # python-evdev < 1.8
+
+    def scan(self):
+        nodes = self.readable_nodes()
+        if not nodes and not self.warned:
+            self.warned = True
+            log('evdev: no readable /dev/input/event* (needs a uaccess udev rule or the input group); '
+                'the KDE shortcut still works. See README: "Right Ctrl push-to-talk".')
+        for path in nodes:
+            if path in self.devs: continue
+            try:
+                d = self.open_ro(path)
+            except OSError:
+                continue
+            keys = d.capabilities().get(self.ec.EV_KEY, [])
+            if d.name in self.EXCLUDE or self.key not in keys:
+                d.close(); continue
+            self.devs[path] = d
+            log(f'evdev: watching {path} ({d.name})')
+        self.next_scan = time.monotonic() + 5
+
+    def run(self):
+        while True:
+            try:
+                self._loop()
+            except Exception as e:                       # never let push-to-talk / triple Esc die silently
+                log('evdev listener error, restarting:', e)
+                for d in list(self.devs.values()): self._drop(d)
+                self.down.clear(); self.trigger_down = False
+                time.sleep(1)
+
+    def _loop(self):
+        import select
+        while True:
+            if time.monotonic() >= self.next_scan: self.scan()
+            if not self.devs:
+                time.sleep(2); continue
+            try:
+                ready, _, _ = select.select(list(self.devs.values()), [], [], 2.0)
+            except (OSError, ValueError):
+                self._drop_dead(); continue
+            for d in ready:
+                try:
+                    for ev in d.read():
+                        if ev.type == self.ec.EV_KEY: self.on_key(ev.code, ev.value)
+                except OSError:
+                    self._drop(d)
+
+    def _drop(self, d):
+        self.devs.pop(d.path, None)
+        try: d.close()
+        except OSError: pass
+
+    def _drop_dead(self):
+        for d in list(self.devs.values()):
+            try: d.fileno() and os.fstat(d.fileno())
+            except (OSError, ValueError): self._drop(d)
+
+    def on_key(self, code, value):
+        if value == 2: return                                   # autorepeat
+        if code == self.key:
+            if value == 1:
+                self.trigger_down = True
+                self.chord = bool(self.down)                    # e.g. Shift held, then RightCtrl: not ours
+                if not self.chord: self.dikte.ptt_press()
+            else:
+                self.trigger_down = False
+                if not self.chord: self.dikte.ptt_release()
+                self.chord = False
+            return
+        if value == 1:
+            self.down.add(code)
+            if self.trigger_down and not self.chord:
+                self.chord = True; self.dikte.ptt_abort()
+            if code == self.ec.KEY_ESC:
+                if self.dikte.state == 'transcribing': self.dikte.cancel()     # Esc while whisper works = cancel
+                self._esc()
+        else:
+            self.down.discard(code)
+
+    def _esc(self):
+        now = time.monotonic()
+        self.esc = [t for t in self.esc if now - t < 1.2] + [now]
+        if len(self.esc) >= 3:
+            self.esc = []
+            hb = RUNTIME / 'n4-computer.active'
+            if hb.exists() and time.time() - hb.stat().st_mtime < 120:
+                computer_pause('triple Esc')
+
+
+# ---------------------------------------------------------------- control socket + daemon
+def serve_socket(d):
+    SOCK.unlink(missing_ok=True)
+    s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM); s.bind(str(SOCK)); os.chmod(SOCK, 0o600); s.listen(4)
+
+    def loop():
+        while True:
+            c, _ = s.accept()
+            try:
+                with c:
+                    c.settimeout(5)
+                    cmd = c.recv(64).decode(errors='replace').strip()
+                    fn = {'toggle': d.toggle, 'start': lambda: d.state == 'idle' and d.toggle(), 'cancel': d.cancel,
+                          'stop': lambda: d.state in ('recording', 'latched') and d.toggle(), 'status': None}.get(cmd, 'bad')
+                    if fn == 'bad': c.sendall(b'{"error":"unknown command"}\n'); continue
+                    if fn: fn()
+                    c.sendall((json.dumps(d.status(), ensure_ascii=False) + '\n').encode())
+            except Exception as e:
+                log('control socket client:', e)
+    threading.Thread(target=loop, daemon=True).start()
+
+
+def computer_pause(why='Meta+Alt+Esc'):
+    """Kill switch: only ever pauses (pressing it twice in a panic must not resume). Resume: `n4-computer resume`."""
+    try: (RUNTIME / 'n4-computer.paused').write_text(str(time.time()))
+    except OSError as e: log('pause failed:', e); return
+    log(f'{why}: n4-computer paused')
+    try:
+        subprocess.Popen(['notify-send', '-a', 'Claude', '-i', 'media-playback-pause', '-t', '4000', '-e',
+                          'Claude bilgisayar kontrolü DURDURULDU', 'Devam için: n4-computer resume'],
+                         stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    except OSError:
+        pass
+
+
+def daemon():
+    d = Dikte()
+    serve_socket(d)
+    from gi.repository import GLib, Gio
+    loop = GLib.MainLoop()
+    hk = Hotkeys(d, {
+        'push-to-talk': ('Dikte (basılı tut: konuş, iki kez dokun: eller serbest)', os.environ.get('N4_DIKTE_KEY', 'Meta+Space'),
+                         d.ptt_press, d.ptt_release),
+        'computer-pause': ('Claude bilgisayar kontrolü: DURDUR (devam: n4-computer resume)',
+                           os.environ.get('N4_DIKTE_PAUSE_KEY', 'Meta+Alt+Escape'), computer_pause, None),
+    })
+
+    def appeared(*_):
+        try: hk.register()
+        except Exception as e: log('kglobalaccel registration failed:', e)
+
+    def vanished(*_):
+        log('kglobalaccel not on the session bus (KDE shortcuts inactive; evdev trigger still works)')
+        hk.unsubscribe()
+    Gio.bus_watch_name(Gio.BusType.SESSION, 'org.kde.kglobalaccel', Gio.BusNameWatcherFlags.NONE, appeared, vanished)
+
+    if os.environ.get('N4_DIKTE_EVDEV', '1') == '1':
+        try:
+            global EVDEV
+            ev = EvdevHotkeys(d, os.environ.get('N4_DIKTE_EVDEV_KEY', 'KEY_RIGHTCTRL'))
+            EVDEV = ev
+            threading.Thread(target=ev.run, daemon=True).start()
+        except Exception as e:
+            log('evdev trigger unavailable:', e)
+    for sg in (signal.SIGTERM, signal.SIGINT):
+        GLib.unix_signal_add(GLib.PRIORITY_DEFAULT, sg, lambda *_: (d.cancel(), loop.quit(), False)[-1])
+    def preload():                                   # first dictation should not pay for module load + device setup
+        eng = typing_engine()
+        if eng is not None:
+            try: eng.keyboard()
+            except Exception as e: log('typing engine preload:', e)
+    if not DRY: threading.Thread(target=preload, daemon=True).start()
+    log(f'ready (v{VERSION}, whisper {URL}, lang {LANG})')
+    loop.run()
+    hk.deactivate()
+    SOCK.unlink(missing_ok=True)
+
+
+def client(cmd):
+    try:
+        s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM); s.settimeout(5); s.connect(str(SOCK))
+        s.sendall(cmd.encode() + b'\n'); print(s.recv(65536).decode().strip()); return 0
+    except OSError as e:
+        print(json.dumps({'error': f'daemon not reachable: {e}'})); return 1
+
+
+def transcribe_file(path, lang):
+    pcm = subprocess.run(['ffmpeg', '-v', 'error', '-i', path, '-ac', '1', '-ar', str(RATE), '-f', 's16le', '-'],
+                         capture_output=True, check=True).stdout
+    t0 = time.monotonic()
+    raw, detected = transcribe(wav_bytes(pcm), lang=lang)
+    print(json.dumps({'seconds': round(len(pcm) / 2 / RATE, 2), 'rms': round(pcm_rms(pcm), 4), 'ms': round((time.monotonic() - t0) * 1000),
+                      'language': detected, 'vad': VAD['on'], 'raw': raw, 'clean': clean(raw)}, ensure_ascii=False))
+    return 0
+
+
+if __name__ == '__main__':
+    a = sys.argv[1:]
+    if not a: print(__doc__); sys.exit(2)
+    if a[0] == 'daemon': daemon()
+    elif a[0] == 'file' and len(a) >= 2:
+        lang = a[a.index('--lang') + 1] if '--lang' in a else LANG
+        sys.exit(transcribe_file(a[1], lang))
+    elif a[0] in ('toggle', 'start', 'stop', 'cancel', 'status'): sys.exit(client(a[0]))
+    else: print(__doc__); sys.exit(2)

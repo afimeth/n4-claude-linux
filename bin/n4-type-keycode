@@ -1,0 +1,207 @@
+#!/usr/bin/python3
+"""New4 desktop text input (KDE Plasma Wayland / gplasma shell).
+
+Default: native keycodes. The active KDE layout is read (org.kde.keyboard, kxkbrc fallback),
+every character is resolved to evdev key + modifiers with xkbcommon, and the whole sequence is
+sent as ONE `ydotool key` batch through uinput. No clipboard, no XWayland, works for apps
+without paste (n4-office embedded terminals). Never sends Enter: '\\n', '\\r', '\\t' are dropped
+and counted. If any character is not on the layout, nothing is sent (exit 3, not_submitted).
+
+Opt-in legacy path: NEW4_TYPE_MODE=paste -> clipboard-preserving Qt paste (~/.local/libexec/new4-type),
+with the XWayland context taken from ksmserver/kded6/plasmashell/gplasma.
+
+Exit codes: 0 submitted (JSON on stdout); 3 not_submitted (nothing sent); other = outcome unknown.
+Flags: --dry-run (print plan JSON, send nothing), --selftest (decode plan back through xkb state).
+"""
+import json, os, pathlib, re, subprocess, sys
+
+UID = os.getuid()
+RUNTIME = os.environ.get('XDG_RUNTIME_DIR') or f'/run/user/{UID}'
+SOCKET = os.environ.get('YDOTOOL_SOCKET') or f'{RUNTIME}/.ydotool_socket'
+DROP = {'\n': 'newline', '\r': 'newline', '\t': 'tab'}
+MOD_KEYS = {'Shift': 42, 'Control': 29, 'Mod1': 56, 'Alt': 56}  # Mod5/LevelThree resolved from keymap
+
+
+def not_submitted(code, message, **extra):
+    sys.stderr.write(json.dumps({'error': code, 'message': message, 'submitted': False, **extra}, ensure_ascii=False) + '\n')
+    sys.exit(3)
+
+
+def proc_env(names):
+    for p in pathlib.Path('/proc').iterdir():
+        try:
+            if not p.name.isdigit() or p.stat().st_uid != UID: continue
+            if (p / 'comm').read_text().strip() not in names: continue
+            v = dict(x.split('=', 1) for x in (p / 'environ').read_bytes().decode(errors='replace').split('\0') if '=' in x)
+            if v.get('DISPLAY') and v.get('XAUTHORITY'): return v
+        except (OSError, ValueError): continue
+    return {}
+
+
+def paste_mode(text):
+    env = os.environ.copy()
+    v = proc_env({'plasmashell', 'gplasma', 'ksmserver', 'kded6', 'kwin_wayland'})
+    for k in ('DISPLAY', 'XAUTHORITY', 'DBUS_SESSION_BUS_ADDRESS'):
+        if k in v: env[k] = v[k]
+    if not env.get('DISPLAY') or not env.get('XAUTHORITY'):
+        not_submitted('xwayland_unavailable', 'Desktop XWayland context unavailable for paste mode')
+    env['QT_QPA_PLATFORM'] = 'xcb'; env['YDOTOOL_SOCKET'] = SOCKET
+    exe = os.path.expanduser('~/.local/libexec/new4-type')
+    r = subprocess.run([exe], input=text.encode(), env=env, capture_output=True, timeout=9)
+    sys.stdout.buffer.write(r.stdout); sys.stderr.buffer.write(r.stderr); sys.exit(r.returncode)
+
+
+def active_layout():
+    """(layout, variant, source) of the active KDE layout. The layout/variant lists come from kxkbrc; KDE's D-Bus only
+    tells which index is active (its getLayoutsList gives display labels, not xkb variants: tr+f and tr both say 'tr')."""
+    env = {**os.environ, 'DBUS_SESSION_BUS_ADDRESS': os.environ.get('DBUS_SESSION_BUS_ADDRESS') or f'unix:path={RUNTIME}/bus'}
+    lays, variants, source = [], [], 'default'
+    try:
+        cfg = pathlib.Path('~/.config/kxkbrc').expanduser().read_text()
+        m = re.search(r'^LayoutList=(.*)$', cfg, re.M)
+        if m and m[1].strip():
+            lays = [x.strip() for x in m[1].split(',')]; source = 'kxkbrc'
+            v = re.search(r'^VariantList=(.*)$', cfg, re.M)
+            variants = [x.strip() for x in v[1].split(',')] if v else []
+    except OSError:
+        pass
+    q = lambda method: json.loads(subprocess.run(
+        ['busctl', '--user', '--json=short', 'call', 'org.kde.keyboard', '/Layouts', 'org.kde.KeyboardLayouts', method],
+        env=env, capture_output=True, text=True, timeout=3, check=True).stdout)['data'][0]
+    idx = 0
+    try:
+        idx = int(q('getLayout'))
+        source += '+org.kde.keyboard'
+        if not lays:                                   # no kxkbrc: the short names are the xkb layouts (variant unknown)
+            lays = [x[0] for x in q('getLayoutsList')]
+    except Exception:
+        pass
+    if not lays: return 'us', '', 'default'
+    if not 0 <= idx < len(lays): idx = 0
+    return lays[idx] or 'us', variants[idx] if idx < len(variants) else '', source
+
+
+def build_table(km):
+    from xkbcommon import xkb
+    names = {i: km.mod_get_name(i) for i in range(km.num_mods())}
+    lvl3 = None
+    for kc in range(km.min_keycode(), km.max_keycode() + 1):
+        try:
+            syms = km.key_get_syms_by_level(kc, 0, 0)
+        except Exception:
+            continue
+        if syms and xkb.keysym_get_name(syms[0]) == 'ISO_Level3_Shift':
+            if lvl3 is None or kc - 8 == 100: lvl3 = kc - 8
+    modkey = dict(MOD_KEYS)
+    if lvl3 is not None: modkey['Mod5'] = modkey['LevelThree'] = lvl3
+
+    def mask_keys(mask):
+        keys = []
+        for i, n in names.items():
+            if mask & (1 << i):
+                if n not in modkey: return None
+                if modkey[n] not in keys: keys.append(modkey[n])
+        return keys
+
+    table = {}
+    for kc in range(km.min_keycode(), km.max_keycode() + 1):
+        try:
+            nlev = km.num_levels_for_key(kc, 0)
+        except Exception:
+            continue
+        for lev in range(nlev):
+            syms = km.key_get_syms_by_level(kc, 0, lev)
+            if len(syms) != 1: continue
+            name = xkb.keysym_get_name(syms[0])
+            if name.startswith('dead_') or name.startswith('KP_'): continue
+            ch = xkb.keysym_to_string(syms[0])
+            if not ch or len(ch) != 1 or (ord(ch) < 32 and ch != ' ') or ord(ch) == 127: continue
+            best = None
+            for mask in km.key_get_mods_for_level(kc, 0, lev):
+                keys = mask_keys(mask)
+                if keys is None: continue
+                if best is None or len(keys) < len(best): best = keys
+            if best is None: continue
+            if not 1 <= kc - 8 < 128: continue  # main keyboard block only (no media/XF86 keys)
+            cand = (kc - 8, best)
+            old = table.get(ch)
+            if old is None or (len(best), kc) < (len(old[1]), old[0] + 8): table[ch] = cand
+    return table, modkey
+
+
+def plan_events(text, table):
+    events, dropped, missing = [], {}, []
+    for ch in text:
+        if ch in DROP:
+            dropped[DROP[ch]] = dropped.get(DROP[ch], 0) + 1; continue
+        if ch not in table:
+            if ch not in missing: missing.append(ch)
+            continue
+        key, mods = table[ch]
+        events += [f'{m}:1' for m in mods] + [f'{key}:1', f'{key}:0'] + [f'{m}:0' for m in reversed(mods)]
+    return events, dropped, missing
+
+
+def selftest(km, events):
+    """Decode the planned evdev events back through an xkb state: must reproduce the text."""
+    st = km.state_new(); out = []
+    from xkbcommon import xkb
+    for e in events:
+        code, down = e.split(':'); kc = int(code) + 8
+        if down == '1':
+            s = st.key_get_string(kc)
+            if s and s.isprintable(): out.append(s)
+            st.update_key(kc, xkb.XKB_KEY_DOWN)
+        else:
+            st.update_key(kc, xkb.XKB_KEY_UP)
+    return ''.join(out)
+
+
+def main():
+    args = sys.argv[1:]
+    text = sys.stdin.buffer.read().decode('utf-8')
+    if os.environ.get('NEW4_TYPE_MODE') == 'paste' and '--dry-run' not in args and '--selftest' not in args:
+        paste_mode(text)
+    try:
+        from xkbcommon import xkb
+    except ImportError:
+        not_submitted('xkbcommon_missing', 'python-xkbcommon is not installed')
+    layout, variant, source = active_layout()
+    km = xkb.Context().keymap_new_from_names(layout=layout, variant=variant or None)
+    table, _ = build_table(km)
+    events, dropped, missing = plan_events(text, table)
+    if missing:
+        not_submitted('unsupported_char', f'Characters not on layout {layout}: ' + ''.join(missing), layout=layout, chars=missing)
+    meta = {'text_method': 'native-keycode', 'layout': layout, 'variant': variant, 'layout_source': source,
+            'chars': len(text) - sum(dropped.values()), 'events': len(events), 'enter_sent': False, 'clipboard_touched': False}
+    if dropped: meta['dropped'] = dropped
+    if '--dry-run' in args or '--selftest' in args:
+        out = {'submitted': False, 'dry_run': True, **meta, 'plan': events}
+        if '--selftest' in args:
+            decoded = selftest(km, events)
+            want = ''.join(c for c in text if c not in DROP)
+            out.update(decoded=decoded, selftest_ok=decoded == want)
+            print(json.dumps(out, ensure_ascii=False)); sys.exit(0 if decoded == want else 1)
+        print(json.dumps(out, ensure_ascii=False)); return
+    for f in pathlib.Path('/sys/class/leds').glob('*::capslock'):
+        try:
+            if (f / 'brightness').read_text().strip() != '0':
+                not_submitted('capslock_on', 'Caps Lock is on; text would be mis-cased')
+        except OSError: pass
+    if not os.path.exists(SOCKET):
+        not_submitted('ydotool_unavailable', f'ydotoold socket missing: {SOCKET}')
+    if not events:
+        print(json.dumps({'submitted': True, **meta})); return
+    env = {**os.environ, 'YDOTOOL_SOCKET': SOCKET}
+    # Release modifiers first and last, so a held key on the real keyboard cannot change the text.
+    release = ['42:0', '54:0', '29:0', '97:0', '56:0', '100:0']
+    batch = release + events + release
+    timeout = 5 + len(batch) * 0.02
+    r = subprocess.run(['ydotool', 'key', '-d', '6', *batch], env=env, capture_output=True, text=True, timeout=timeout)
+    if r.returncode != 0:
+        sys.stderr.write((r.stderr or 'ydotool key failed')[:1500]); sys.exit(1)
+    print(json.dumps({'submitted': True, **meta}, ensure_ascii=False))
+
+
+if __name__ == '__main__':
+    main()

@@ -1,0 +1,1242 @@
+#!/usr/bin/python3
+"""n4-computer — Computer Use for Claude on Linux (KDE Plasma Wayland) as an MCP stdio server.
+
+The Claude Desktop Linux beta ships without Computer Use. This server gives any MCP client
+(Claude Desktop, Claude Code, ...) the action vocabulary of Anthropic's computer tool and drives
+the real desktop through the New4 primitives that already run on every node:
+  screen        new4-io-worker capture   (KWin ScreenShot2, PipeWire fallback)
+  pointer       own absolute uinput device "n4-computer pointer" (exact, needs no KWin D-Bus)
+  keys + text   own uinput keyboard "n4-computer keyboard"; text and printable keys are resolved through the
+                active xkb layout (TR-Q safe, xkbcommon via the vendored n4-type-keycode); characters the layout
+                cannot produce (emoji...) are pasted: clipboard + primary selection, Shift+Insert, both restored
+  fallbacks     ydotoold socket + new4-io-worker closed-loop moves when /dev/uinput is not usable
+Tools and parameters match Anthropic's computer_toolset (screenshot, zoom, left_click ... wait). Coordinates are
+pixels of the most recent screenshot, downscaled like Claude Desktop does (28 px tiles, <= 1568 px / 1568 tiles, JPEG q75).
+
+Safety: the pause file ($XDG_RUNTIME_DIR/n4-computer.paused; `n4-computer pause|resume|toggle`, or the
+n4-dikte kill switches: triple Esc, Meta+Alt+Esc) blocks every input action. Keyboard input is checked against
+KWin's active window: never into the desktop/wallpaper (it can embed live shells) or Claude's own window; only
+clicks in terminals and IDEs (like the official computer use; N4C_KEYS_IN_TERMINALS=1 allows typing); refused
+outright when KWin cannot be asked (N4C_BLIND_KEYS=1 allows). Power/sleep keys, Alt+SysRq and Ctrl+Alt+F-keys /
+Ctrl+Alt+Del are never sent. Nothing is sent while the owner holds a modifier on a real keyboard. Our own devices
+vanish with the process (even on SIGKILL), so no key or button can stay pressed. A transient KDE notification
+shows when Claude starts driving; every action goes to ~/.local/state/n4-computer/actions.jsonl (text: length only).
+
+Usage:  n4-computer            run the MCP server on stdio (what Claude Desktop launches)
+        n4-computer pause|resume|toggle|status
+Env:    N4C_MAX_PX / N4C_MAX_TOKENS (1568)  N4C_JPEG_Q (75)  N4C_SETTLE_MS (450)  N4C_CLICK_GAP_MS (500)  N4C_KEY_DELAY_MS (3)
+        N4C_KEYS_IN_TERMINALS=1  N4C_BLIND_KEYS=1  N4C_FOCUS_GUARD=0  N4C_POINTER=relative  N4C_KEYBOARD=ydotool
+        N4C_IO_WORKER  N4C_TYPE  N4C_KDOTOOL  YDOTOOL_SOCKET
+        N4C_FAKE=1 + N4C_FAKE_LOG=path  (test mode: synthetic screen, actions logged instead of sent)
+"""
+import base64, fcntl, io, itertools, json, math, os, pathlib, queue, re, shutil, signal, socket, struct, subprocess, sys, threading, time
+
+VERSION = '0.3.0'
+HOME = pathlib.Path.home()
+UID = os.getuid()
+RUNTIME = pathlib.Path(os.environ.get('XDG_RUNTIME_DIR') or f'/run/user/{UID}')
+os.environ.setdefault('XDG_RUNTIME_DIR', str(RUNTIME))
+os.environ.setdefault('DBUS_SESSION_BUS_ADDRESS', f'unix:path={RUNTIME}/bus')
+os.environ.setdefault('KDE_SESSION_VERSION', '6')     # kdotool refuses to run without it
+if not os.environ.get('WAYLAND_DISPLAY'):
+    _w = sorted(p.name for p in RUNTIME.glob('wayland-[0-9]*') if not p.name.endswith('.lock'))
+    if _w: os.environ['WAYLAND_DISPLAY'] = _w[0]
+IO_WORKER = os.environ.get('N4C_IO_WORKER', str(HOME / '.local/bin/new4-io-worker'))
+_HERE = pathlib.Path(os.path.realpath(__file__)).parent
+TYPER = os.environ.get('N4C_TYPE') or str(next((p for p in (_HERE / 'n4-type-keycode', HOME / '.local/bin/n4-type-keycode', HOME / '.local/bin/new4-type') if p.exists()), HOME / '.local/bin/new4-type'))
+YDOTOOL_SOCKET = os.environ.get('YDOTOOL_SOCKET', str(RUNTIME / '.ydotool_socket'))
+# Separate click actions must never merge into a double/triple click: GTK, Qt and KDE count presses within their
+# double-click time (400 ms default) as one sequence, and GTK's TextView even does so across distant points.
+CLICK_GAP = int(os.environ.get('N4C_CLICK_GAP_MS', '500')) / 1000
+MAX_PX = int(os.environ.get('N4C_MAX_PX', 1568))          # same budget as Claude Desktop's own computer use:
+MAX_TOKENS = int(os.environ.get('N4C_MAX_TOKENS', 1568))  # 28 px tiles, <= 1568 px and <= 1568 tiles (1920x1080 -> 1456x819)
+JPEG_Q = int(os.environ.get('N4C_JPEG_Q', 75))
+KEY_DELAY = float(os.environ.get('N4C_KEY_DELAY_MS', 3)) / 1000
+KEYS_IN_TERMINALS = os.environ.get('N4C_KEYS_IN_TERMINALS') == '1'
+BLIND_KEYS = os.environ.get('N4C_BLIND_KEYS') == '1'
+FOCUS_GUARD = os.environ.get('N4C_FOCUS_GUARD', '1') != '0'
+KDOTOOL = next((c for c in (os.environ.get('N4C_KDOTOOL'), shutil.which('kdotool'), str(HOME / '.cargo/bin/kdotool'),
+                            '/usr/bin/kdotool', '/usr/local/bin/kdotool') if c and os.access(c, os.X_OK)), None)
+POINTER_LOCK = RUNTIME / 'new4-pointer.lock'     # shared with new4-io-worker / New4 Fabric moves
+SETTLE = float(os.environ.get('N4C_SETTLE_MS', 450)) / 1000
+PAUSE_FILE = RUNTIME / 'n4-computer.paused'
+PAUSED_MSG = 'Computer use is PAUSED by the owner (n4-computer pause / kill switch). Stop and ask the owner before continuing.'
+HEARTBEAT = RUNTIME / 'n4-computer.active'      # touched on every input action (n4-dikte triple-Esc kill switch looks at it)
+STATE_DIR = pathlib.Path(os.environ.get('XDG_STATE_HOME') or HOME / '.local/state') / 'n4-computer'
+WORK = RUNTIME / 'n4-computer'
+FAKE = os.environ.get('N4C_FAKE') == '1'
+FAKE_LOG = os.environ.get('N4C_FAKE_LOG')
+NOTIFY_IDLE_S = 60
+PROTOCOLS = ('2024-11-05', '2025-03-26', '2025-06-18', '2025-11-25')
+
+EV_SYN, EV_KEY, EV_REL = 0, 1, 2
+REL_HWHEEL, REL_WHEEL = 6, 8
+BTN = {'left': 0x110, 'right': 0x111, 'middle': 0x112}
+MOD = {'ctrl': 29, 'control': 29, 'ctrl_l': 29, 'control_l': 29, 'ctrl_r': 97, 'control_r': 97,
+       'shift': 42, 'shift_l': 42, 'shift_r': 54,
+       'alt': 56, 'alt_l': 56, 'option': 56, 'alt_r': 100, 'altgr': 100, 'iso_level3_shift': 100,
+       'super': 125, 'super_l': 125, 'super_r': 126, 'meta': 125, 'meta_l': 125, 'meta_r': 126,
+       'win': 125, 'windows': 125, 'cmd': 125, 'command': 125}
+NAMED = {'return': 28, 'enter': 28, 'kp_enter': 96, 'escape': 1, 'esc': 1, 'tab': 15, 'iso_left_tab': 15,
+         'backspace': 14, 'back_space': 14, 'delete': 111, 'del': 111, 'insert': 110, 'ins': 110,
+         'home': 102, 'end': 107, 'page_up': 104, 'pageup': 104, 'prior': 104, 'page_down': 109,
+         'pagedown': 109, 'next': 109, 'up': 103, 'down': 108, 'left': 105, 'right': 106, 'space': 57,
+         'print': 99, 'sysrq': 99, 'pause': 119, 'break': 119, 'scroll_lock': 70, 'caps_lock': 58,
+         'num_lock': 69, 'menu': 127, 'xf86audioraisevolume': 115, 'xf86audiolowervolume': 114,
+         'xf86audiomute': 113, 'xf86audioplay': 164, 'xf86audiopause': 164, 'xf86audionext': 163,
+         'xf86audioprev': 165, 'xf86audiostop': 166, 'xf86monbrightnessup': 225, 'xf86monbrightnessdown': 224}
+NAMED.update({f'f{i}': 58 + i for i in range(1, 11)})
+NAMED.update({'f11': 87, 'f12': 88})
+NAMED.update({f'f{i}': 170 + i for i in range(13, 25)})       # KEY_F13=183 .. KEY_F24=194
+CHARNAME = {'minus': '-', 'plus': '+', 'equal': '=', 'comma': ',', 'period': '.', 'slash': '/',
+            'backslash': '\\', 'semicolon': ';', 'apostrophe': "'", 'grave': '`', 'bracketleft': '[',
+            'bracketright': ']', 'at': '@', 'numbersign': '#', 'dollar': '$', 'percent': '%',
+            'ampersand': '&', 'asterisk': '*', 'parenleft': '(', 'parenright': ')', 'underscore': '_',
+            'question': '?', 'exclam': '!', 'quotedbl': '"', 'colon': ':', 'less': '<', 'greater': '>',
+            'bar': '|', 'asciitilde': '~', 'asciicircum': '^', 'braceleft': '{', 'braceright': '}'}
+SAFE_RELEASE = (42, 54, 29, 97, 56, 100, 125, 126)            # release-only: the kernel drops no-op releases
+MODIFIERS = frozenset(SAFE_RELEASE)
+NEVER_KEYS = frozenset({116, 142, 143, 205, 245, 246, 247})      # power, sleep, wakeup, suspend, display off, wwan, rfkill
+F_KEYS = frozenset(list(range(59, 69)) + [87, 88])              # F1..F12 (Ctrl+Alt+Fn switches VT and drops the session)
+DESKTOP_CLASSES = frozenset({'gplasma', 'plasmashell', 'org.kde.plasmashell'})
+SELF_CLASSES = frozenset({'claude', 'claude-desktop', 'com.anthropic.claude', 'claude desktop'})
+# click-only: terminals, IDEs and command runners (KRunner runs what you type)
+TERMINAL_RE = re.compile(r'(konsole|yakuake|kitty|alacritty|^foot|wezterm|ghostty|ptyxis|tilix|terminator|term|console|'
+                         r'urxvt|rxvt|guake|tilda|sakura|blackbox|contour|^rio$|tabby|warp|^code$|code-oss|codium|'
+                         r'vscodium|^cursor$|dev\.zed\.zed|^zed$|jetbrains-|kdevelop|krunner)', re.I)
+PANEL_TERMINAL_APPS = {'org.kde.dolphin', 'dolphin', 'org.kde.kate', 'kate'}     # F4 opens/focuses an embedded terminal
+ACTIONS = ['screenshot', 'left_click', 'right_click', 'middle_click', 'double_click', 'triple_click',
+           'mouse_move', 'left_click_drag', 'left_mouse_down', 'left_mouse_up', 'scroll', 'type', 'key',
+           'hold_key', 'wait', 'cursor_position', 'zoom']
+INPUT_ACTIONS = set(ACTIONS) - {'screenshot', 'wait', 'cursor_position', 'zoom'}
+
+
+class ToolError(Exception):
+    pass
+
+
+class Interrupted(ToolError):
+    pass
+
+
+def log(*a):
+    print('[n4-computer]', *a, file=sys.stderr, flush=True)
+
+
+def py_cmd(path):
+    """Run New4 python helpers with this interpreter (a venv python3 on PATH may lack gi/PIL/evdev/xkbcommon)."""
+    try:
+        with open(path, 'rb') as f: first = f.readline()
+    except OSError:
+        return [path]
+    return [sys.executable, path] if b'python' in first else [path]
+
+
+def fake_log(rec):
+    if FAKE_LOG:
+        with open(FAKE_LOG, 'a') as f: f.write(json.dumps(rec) + '\n')
+
+
+# ---------------------------------------------------------------- io-worker (screen + pointer)
+class Worker:
+    """One persistent new4-io-worker: its capture size is what move() maps against (multi-monitor)."""
+    def __init__(self):
+        self.p, self.q, self.n, self.lock = None, None, 0, threading.Lock()
+
+    def _start(self):
+        cmd = py_cmd(IO_WORKER)
+        self.p = subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+        self.q = queue.Queue()
+        threading.Thread(target=self._pump, args=(self.p, self.q), daemon=True).start()
+
+    @staticmethod
+    def _pump(p, q):
+        for line in p.stdout: q.put(line)
+        q.put(None)
+
+    def _kill(self):
+        if self.p:
+            try: self.p.kill()
+            except OSError: pass
+        self.p = None
+
+    def call(self, op, timeout=25, **kw):
+        with self.lock:
+            for attempt in (1, 2):
+                if self.p is None or self.p.poll() is not None: self._start()
+                self.n += 1
+                try:
+                    self.p.stdin.write((json.dumps({'id': self.n, 'op': op, **kw}) + '\n').encode()); self.p.stdin.flush()
+                    deadline = time.monotonic() + timeout
+                    while True:
+                        line = self.q.get(timeout=max(0.1, deadline - time.monotonic()))
+                        if line is None: raise OSError('io-worker exited')
+                        r = json.loads(line)
+                        if r.get('id') == self.n: break
+                except (OSError, ValueError, queue.Empty) as e:
+                    self._kill()
+                    if attempt == 2: raise ToolError(f'screen/pointer backend failed during {op}: {e}')
+                    continue
+                if not r.get('ok'):
+                    err = r.get('error') or 'unknown error'
+                    if 'Resource temporarily unavailable' in err or 'BlockingIOError' in err:
+                        err = 'pointer is busy: another New4 driver holds the pointer lock; retry in a moment'
+                    raise ToolError(f'{op}: {err}')
+                return r['result']
+
+
+class FakeWorker:
+    def __init__(self): self.pos = {'x': 10, 'y': 10}
+
+    def call(self, op, timeout=25, **kw):
+        fake_log({'worker': op, **kw})
+        if op == 'capture':
+            from PIL import Image, ImageDraw
+            im = Image.new('RGB', (1920, 1080), (30, 30, 40)); d = ImageDraw.Draw(im)
+            for x in range(0, 1920, 120): d.line([(x, 0), (x, 1080)], fill=(70, 70, 90))
+            for y in range(0, 1080, 120): d.line([(0, y), (1920, y)], fill=(70, 70, 90))
+            d.rectangle([800, 450, 1120, 630], outline=(250, 200, 0), width=4); d.text((830, 520), 'FAKE n4-computer', fill=(255, 255, 255))
+            im.save(kw['path'], 'PNG')
+            return {'backend': 'fake', 'format': 'png', 'width': 1920, 'height': 1080}
+        if op == 'pointer': return dict(self.pos)
+        if op == 'move':
+            self.pos = {'x': kw['x'], 'y': kw['y']}
+            return {'verified': True, 'actual': self.pos, 'driver': 'fake'}
+        return {'pid': 0}
+
+
+# ---------------------------------------------------------------- uinput through ydotoold
+class Uinput:
+    def __init__(self): self.s = None
+
+    def _send(self, t, c, v):
+        if FAKE:
+            fake_log({'ev': [t, c, v]}); return
+        for attempt in (1, 2):
+            try:
+                if self.s is None:
+                    if not os.path.exists(YDOTOOL_SOCKET): raise ToolError(f'ydotoold socket missing ({YDOTOOL_SOCKET}); is ydotoold.service running?')
+                    self.s = socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM); self.s.connect(YDOTOOL_SOCKET)
+                self.s.send(struct.pack('llHHi', 0, 0, t, c, v)); self.s.send(struct.pack('llHHi', 0, 0, EV_SYN, 0, 0))
+                return
+            except OSError as e:
+                if self.s: self.s.close()
+                self.s = None
+                if attempt == 2: raise ToolError(f'ydotoold send failed: {e}')
+
+    def key(self, code, down, delay=0.006):
+        self._send(EV_KEY, code, 1 if down else 0)
+        if delay: time.sleep(delay)
+
+    def wheel(self, code, value):
+        self._send(EV_REL, code, value)
+
+
+# ---------------------------------------------------------------- absolute pointer (own uinput device)
+class AbsPointer:
+    """A virtual absolute pointer ("n4-computer pointer"), like a VM tablet: libinput reports absolute motion that
+    KWin maps onto the whole workspace, so positioning is exact and needs neither KWin D-Bus nor cursor telemetry
+    (both are gone when kwin_wayland loses its session-bus connection). Buttons and wheel go through it too."""
+    RANGE = 32767
+
+    def __init__(self):
+        from evdev import UInput, AbsInfo, ecodes as e
+        self.e = e
+        caps = {e.EV_KEY: [e.BTN_LEFT, e.BTN_RIGHT, e.BTN_MIDDLE],
+                e.EV_ABS: [(e.ABS_X, AbsInfo(0, 0, self.RANGE, 0, 0, 0)), (e.ABS_Y, AbsInfo(0, 0, self.RANGE, 0, 0, 0))],
+                e.EV_REL: [e.REL_WHEEL, e.REL_HWHEEL]}
+        self.ui = UInput(caps, name='n4-computer pointer', vendor=0x4e34, product=0x0001, version=1)
+        time.sleep(0.4)                                   # let udev/libinput/KWin pick the new device up
+
+    last = None
+
+    def move(self, cx, cy, cw, ch):
+        e = self.e
+        ax = min(self.RANGE, max(0, int((cx + 0.5) * (self.RANGE + 1) / cw)))
+        ay = min(self.RANGE, max(0, int((cy + 0.5) * (self.RANGE + 1) / ch)))
+        if (ax, ay) == self.last:
+            # the kernel drops ABS events that repeat the device's last value, and someone may have moved the
+            # pointer with another device since: step one unit aside first so the real move is always delivered
+            self.ui.write(e.EV_ABS, e.ABS_X, ax - 1 if ax > 0 else ax + 1); self.ui.syn()
+        self.ui.write(e.EV_ABS, e.ABS_X, ax); self.ui.write(e.EV_ABS, e.ABS_Y, ay); self.ui.syn()
+        self.last = (ax, ay)
+
+    def button(self, code, down):
+        self.ui.write(self.e.EV_KEY, code, 1 if down else 0); self.ui.syn()
+
+    def wheel(self, code, value):
+        self.ui.write(self.e.EV_REL, code, value); self.ui.syn()
+
+    def close(self):
+        try: self.ui.close()
+        except Exception: pass
+
+
+class KeyDevice:
+    """Own virtual keyboard ("n4-computer keyboard"). When this process dies, even by SIGKILL (Claude Desktop kills
+    a server 2 s after SIGTERM), the kernel removes the device and libinput releases whatever it still held. Keys
+    sent through ydotoold's shared device would stay pressed instead. Same seat keymap as every keyboard."""
+    def __init__(self, name='n4-computer keyboard'):
+        from evdev import UInput, ecodes as e
+        self.e = e
+        keys = [c for c in range(1, 249) if c not in NEVER_KEYS]
+        self.ui = UInput({e.EV_KEY: keys}, name=name, vendor=0x4e34, product=0x0003, version=1)
+        self.down = set()
+        time.sleep(0.4)                                   # let udev/libinput/KWin pick the new device up
+
+    def key(self, code, down, delay=KEY_DELAY):
+        if code in NEVER_KEYS: raise ToolError('refused: power/sleep keys are never sent')
+        self.ui.write(self.e.EV_KEY, code, 1 if down else 0); self.ui.syn()
+        (self.down.add if down else self.down.discard)(code)
+        if delay: time.sleep(delay)
+
+    def release_all(self):
+        for c in list(self.down): self.key(c, False, 0)
+
+    def close(self):
+        try: self.release_all(); self.ui.close()
+        except Exception: pass
+
+
+KEY_DEVICE_NAME = 'n4-computer keyboard'           # n4-dikte loads this module and sets 'n4-dikte keyboard'
+
+
+def make_key_device():
+    if FAKE or os.environ.get('N4C_KEYBOARD') == 'ydotool': return None
+    try:
+        return KeyDevice(KEY_DEVICE_NAME)
+    except Exception as ex:
+        log('own keyboard device unavailable, using the ydotoold socket:', ex)
+        return None
+
+
+def make_abs_pointer():
+    if FAKE or os.environ.get('N4C_POINTER') == 'relative': return None
+    try:
+        return AbsPointer()
+    except Exception as ex:                                  # no /dev/uinput access or no python-evdev
+        log('absolute pointer unavailable, using closed-loop relative moves:', ex)
+        return None
+
+
+class ModWatch:
+    """Which modifiers are held right now on the real keyboards (evdev EVIOCGKEY, read-only, nothing grabbed).
+    Injected keys combine with them in the seat's xkb state: Shift held by the owner turns typed text upper-case,
+    a held Meta turns letters into KWin shortcuts. Needs read access to /dev/input (uaccess rule); else no check."""
+    OWN = ('n4-computer keyboard', 'n4-computer pointer')     # ours; n4-dikte's 'n4-dikte keyboard' counts as a person
+
+    def __init__(self):
+        self.devs, self.t, self.readable = {}, 0.0, False
+
+    def _scan(self):
+        self.t = time.monotonic()
+        try: from evdev import InputDevice
+        except ImportError: return
+        nodes = [str(p) for p in pathlib.Path('/dev/input').glob('event*') if os.access(p, os.R_OK)]
+        self.readable = bool(nodes)
+        for path in list(self.devs):
+            if path not in nodes: self._drop(path)
+        for path in nodes:
+            if path in self.devs: continue
+            try:
+                try: d = InputDevice(path, read_only=True)
+                except TypeError: d = InputDevice(path)
+            except OSError:
+                continue
+            if d.name in self.OWN or 42 not in d.capabilities().get(1, []):   # keyboards only (have Left Shift)
+                d.close(); continue
+            self.devs[path] = d
+
+    def _drop(self, path):
+        d = self.devs.pop(path, None)
+        if d:
+            try: d.close()
+            except OSError: pass
+
+    def held(self):
+        """{device name: [modifier codes]}."""
+        if FAKE: return {}
+        if time.monotonic() - self.t > 5: self._scan()
+        out = {}
+        for path, d in list(self.devs.items()):
+            try: ks = MODIFIERS.intersection(d.active_keys())
+            except Exception: self._drop(path); continue      # unplugged: OSError, or SystemError from the ioctl wrapper
+            if ks: out[d.name] = sorted(ks)
+        return out
+
+
+_geo = {'t': 0.0, 'v': None}
+
+
+def outputs():
+    """Logical output boxes [(x, y, w, h)] in wl_output order, from wayland-info (xdg_output); cached 30 s."""
+    if _geo['v'] is not None and time.monotonic() - _geo['t'] < 30: return _geo['v']
+    outs = []
+    try:
+        txt = subprocess.run(['wayland-info'], capture_output=True, text=True, timeout=5).stdout
+        for m in re.finditer(r'logical_x: (-?\d+), logical_y: (-?\d+)\s+logical_width: (\d+), logical_height: (\d+)', txt):
+            outs.append(tuple(int(v) for v in m.groups()))
+    except (OSError, subprocess.TimeoutExpired):
+        pass
+    _geo.update(t=time.monotonic(), v=outs)
+    return outs
+
+
+# ---------------------------------------------------------------- keyboard layout resolution
+# The planner is the vendored keymap typer (n4-type-keycode): active layout -> xkbcommon keymap -> for every character
+# the evdev key + modifiers that produce it. Loaded in-process once; the layout is re-read every 10 s.
+_typer = {'mod': None}
+_kmap = {'t': 0.0, 'layout': None, 'table': None}
+
+
+def typer_module():
+    if _typer['mod'] is None:
+        import importlib.machinery, importlib.util
+        loader = importlib.machinery.SourceFileLoader('n4_type_keycode', TYPER)
+        mod = importlib.util.module_from_spec(importlib.util.spec_from_loader('n4_type_keycode', loader))
+        loader.exec_module(mod)
+        if not all(hasattr(mod, f) for f in ('active_layout', 'build_table', 'plan_events')):
+            raise ToolError(f'{TYPER} is not the keymap typer (n4-type-keycode); reinstall n4-claude-linux')
+        _typer['mod'] = mod
+    return _typer['mod']
+
+
+def keymap_table():
+    if _kmap['table'] is not None and time.monotonic() - _kmap['t'] < 10: return _kmap['layout'], _kmap['table']
+    m = typer_module()
+    try: from xkbcommon import xkb
+    except ImportError: raise ToolError('python-xkbcommon is missing (pacman -S python-xkbcommon)')
+    layout, variant, _src = m.active_layout()
+    if (layout, variant) != _kmap['layout'] or _kmap['table'] is None:
+        km = xkb.Context().keymap_new_from_names(layout=layout, variant=variant or None)
+        _kmap['table'], _ = m.build_table(km)
+        _kmap['layout'] = (layout, variant)
+        _charmap['m'] = {}
+    _kmap['t'] = time.monotonic()
+    return _kmap['layout'], _kmap['table']
+
+
+def plan_text(text):
+    """-> ([(code, value)...], [characters the layout cannot produce])"""
+    _, table = keymap_table()
+    events, _dropped, missing = typer_module().plan_events(text, table)
+    return [tuple(int(v) for v in e.split(':')) for e in events], list(missing or [])
+
+
+_charmap = {'m': {}}
+
+
+def resolve_char(ch):
+    """(modifier codes, key code) that produce `ch` on the active layout."""
+    if FAKE: return [], 160 + ord(ch) % 40                    # synthetic codes, clear of NEVER_KEYS
+    keymap_table()                                               # refreshes (and clears this cache) on a layout change
+    if ch in _charmap['m']: return _charmap['m'][ch]
+    ev, missing = plan_text(ch)
+    if missing: raise ToolError(f'key "{ch}" is not on the active keyboard layout')
+    main = next((i for i in range(len(ev) - 1) if ev[i][1] == 1 and ev[i + 1] == (ev[i][0], 0)), None)
+    if main is None: raise ToolError(f'could not resolve key "{ch}"')
+    res = ([c for c, v in ev[:main] if v == 1], ev[main][0])
+    _charmap['m'][ch] = res
+    return res
+
+
+def parse_combo(combo):
+    """'ctrl+shift+t' / 'Return' / 'alt+Tab' / 'ctrl++' -> ([modifier codes], key code or None)."""
+    combo = combo.strip()
+    if not combo: raise ToolError('empty key')
+    parts = combo.split('+')
+    if combo.endswith('++'): parts = parts[:-2] + ['+']   # 'ctrl++' = ctrl + plus key
+    parts = [p for p in parts if p != ''] or ['+']
+    mods = []
+    for p in parts[:-1]:
+        code = MOD.get(p.lower())
+        if code is None: raise ToolError(f'unknown modifier "{p}" in "{combo}"')
+        mods.append(code)
+    last = parts[-1]; low = last.lower()
+    if low in MOD and len(last) > 1: return mods + [MOD[low]], None
+    if low in NAMED: return mods, NAMED[low]
+    ch = CHARNAME.get(low, last)
+    if len(ch) != 1: raise ToolError(f'unknown key "{last}" (use xdotool names like Return, Escape, Tab, Page_Down, F5, ctrl+l)')
+    if ch.isalpha() and (42 in mods or 54 in mods):
+        ch = ch.upper()          # TR-Q: Shift+I must be the key whose Shift level is 'I' (KEY_I), not 'İ' (KEY_APOSTROPHE)
+    extra, code = resolve_char(ch)
+    return mods + [m for m in extra if m not in mods], code
+
+
+def check_combo(mods, code, combo):
+    """Refuse key combinations that can take the session or the machine down."""
+    ms = set(mods)
+    if code in NEVER_KEYS: raise ToolError(f'refused "{combo}": power/sleep keys are never sent')
+    if code == 99 and ms & {56, 100}: raise ToolError(f'refused "{combo}": Alt+SysRq is the kernel magic key (can reboot)')
+    if ms & {29, 97} and ms & {56, 100} and (code in F_KEYS or code in (111, 14)):
+        raise ToolError(f'refused "{combo}": Ctrl+Alt+F-key/Del/Backspace switch VT or end the session')
+    if ms & {29, 97} and ms & {125, 126} and code == 1:
+        raise ToolError(f'refused "{combo}": Meta+Ctrl+Esc is KWin\'s Kill Window')
+
+
+def global_combo(mods, code):
+    """Combos KWin consumes itself (launcher, window switching): allowed even where typing is not."""
+    ms = set(mods)
+    if ms & {125, 126}: return True                                        # Meta/Super + anything, or Meta alone
+    if code in (125, 126) and not ms: return True
+    if ms & {56, 100} and code in (15, 59): return True                      # Alt+Tab, Alt+F1 (launcher)
+    return False                         # not Alt+F2/Alt+Space (KRunner runs commands), not Alt+F4 (closes windows)
+
+
+def focus_verdict(win, combos=(), outs=()):
+    """None if keyboard input may go to the focused window `win` = (class, caption, [x, y, w, h]) or None (unknown);
+    otherwise the reason it may not. `combos` = parsed key combos of a key/hold_key action (empty for type)."""
+    if combos and all(global_combo(m, c) for m, c in combos): return None       # KWin consumes these itself
+    if win is None:
+        if BLIND_KEYS: return None
+        if KDOTOOL is None:
+            return ('the focused window cannot be checked because kdotool is not installed (cargo install kdotool, or set '
+                    'N4C_KDOTOOL). Mouse actions still work; the owner can allow blind typing with N4C_BLIND_KEYS=1')
+        return ('the focused window cannot be checked because KWin is not reachable on the session bus (log out '
+                'and back in). Mouse actions still work; the owner can allow blind typing with N4C_BLIND_KEYS=1')
+    cls, _cap, geo = win
+    lc = (cls or '').lower()
+    if lc in DESKTOP_CLASSES:
+        if not geo or not outs or any(geo[2] >= o[2] and geo[3] >= o[3] for o in outs):
+            return ('the desktop/wallpaper has keyboard focus (on this machine it can embed live shells). '
+                    'Click into an application window first')
+        return ('a desktop-shell popup (launcher/panel) has keyboard focus; its search can run commands, so it is '
+                'click-only. Click the item you need instead of typing')
+    if lc in SELF_CLASSES or lc.startswith('claude'):
+        return "Claude's own window has keyboard focus. Click into the application you are working in first"
+    if not KEYS_IN_TERMINALS and TERMINAL_RE.search(lc):
+        return (f'"{cls}" is a terminal or IDE, where this computer use may only click and scroll (like the official '
+                'Claude computer use). The owner can allow typing there with N4C_KEYS_IN_TERMINALS=1')
+    if not KEYS_IN_TERMINALS and lc in PANEL_TERMINAL_APPS and any(c == 62 and set(m) != {56} for m, c in combos):
+        return f'F4 opens or focuses the embedded terminal panel of "{cls}", and terminals are click-only'
+    return None
+
+
+def focused_window():
+    """(class, caption, [x, y, w, h]) of KWin's active window, or None when KWin cannot be asked."""
+    if KDOTOOL is None: return None
+    try:
+        r = subprocess.run([KDOTOOL, 'getactivewindow', 'getwindowclassname', 'getwindowname', 'getwindowgeometry'],
+                           capture_output=True, text=True, timeout=4)
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+    out = r.stdout
+    m = re.search(r'Position:\s*(-?[\d.]+),(-?[\d.]+)\s+Geometry:\s*([\d.]+)x([\d.]+)', out)
+    if r.returncode != 0 or not m: return None
+    lines = out.split('\n')
+    cap = lines[1].strip() if len(lines) > 1 and not lines[1].startswith('Window {') else ''
+    return lines[0].strip(), cap, [round(float(v)) for v in m.groups()]
+
+
+# ---------------------------------------------------------------- the computer
+class Computer:
+    def __init__(self, watch_pause=True):
+        self.worker = FakeWorker() if FAKE else Worker()
+        self.ui = Uinput()
+        self.cap = None       # (capture w, capture h)
+        self.view = None      # (scaled w, scaled h) as sent to the model
+        self.last_input = 0.0
+        self.held = set()
+        self.last_release = 0.0
+        self.guarded = False      # inside an MCP input action: focus re-checked per combo/segment, pause per key event
+        self.switched = False     # a window-switching combo was sent in this action
+        self.ticks = 0
+        self.action_lock = threading.Lock()
+        if watch_pause: threading.Thread(target=self._pause_watch, daemon=True).start()
+        self.abs = None           # AbsPointer, created on the first pointer action
+        self.abs_tried = False
+        self.kbd = None           # KeyDevice, created on the first key
+        self.kbd_tried = False
+        self.modwatch = ModWatch()
+        self.lockf = None
+        self.backend = None       # capture backend of the latest screenshot
+
+    # -- screen
+    def _grab(self):
+        from PIL import Image
+        WORK.mkdir(mode=0o700, parents=True, exist_ok=True)
+        path = WORK / f'shot-{os.getpid()}.png'
+        try:
+            meta = self.worker.call('capture', path=str(path), format='png')
+            im = Image.open(path); im.load()
+        finally:
+            path.unlink(missing_ok=True)
+        return meta, im.convert('RGB')
+
+    @staticmethod
+    def _fit(w, h, upscale=1.0):
+        """Largest size (aspect kept) with ceil(W/28)*ceil(H/28) <= MAX_TOKENS and max side <= MAX_PX."""
+        def ok(W):
+            H = max(1, round(W * h / w))
+            return max(W, H) <= MAX_PX and math.ceil(W / 28) * math.ceil(H / 28) <= MAX_TOKENS
+        hi = max(1, int(w * upscale)); lo = 1
+        if ok(hi): W = hi
+        else:
+            while lo < hi - 1:
+                mid = (lo + hi) // 2
+                lo, hi = (mid, hi) if ok(mid) else (lo, mid)
+            W = lo
+        return W, max(1, round(W * h / w))
+
+    @staticmethod
+    def _encode(im):
+        for q in (JPEG_Q, 60, 45, 35):
+            buf = io.BytesIO(); im.save(buf, 'JPEG', quality=q)
+            if buf.tell() <= 880_000: break
+        return buf.getvalue(), 'image/jpeg'
+
+    def screenshot(self):
+        t0 = time.monotonic()
+        meta, im = self._grab()
+        cw, ch = im.size
+        w, h = self._fit(cw, ch)
+        if (w, h) != (cw, ch):
+            from PIL import Image
+            im = im.resize((w, h), Image.LANCZOS)
+        self.cap, self.view, self.backend = (cw, ch), (w, h), meta.get('backend')
+        data, mime = self._encode(im)
+        note = (f'Screenshot {w}x{h} px of the Linux desktop (screen {cw}x{ch}, scale {cw / w:.3f}, {meta.get("backend", "?")}, '
+                f'{round((time.monotonic() - t0) * 1000)} ms). Coordinates for every action are pixels of this image.')
+        return [{'type': 'text', 'text': note}, {'type': 'image', 'data': base64.b64encode(data).decode(), 'mimeType': mime}]
+
+    def _ensure_view(self):
+        if self.view is None: self.screenshot()
+
+    def to_cap(self, xy, name='coordinate'):
+        self._ensure_view()
+        if not (isinstance(xy, (list, tuple)) and len(xy) == 2): raise ToolError(f'{name} must be [x, y]')
+        x, y = (float(v) for v in xy)
+        (w, h), (cw, ch) = self.view, self.cap
+        if not (0 <= x < w and 0 <= y < h): raise ToolError(f'{name} {list(xy)} is outside the screenshot ({w}x{h}); take a new screenshot')
+        return min(cw - 1, round(x * cw / w)), min(ch - 1, round(y * ch / h))
+
+    def to_view(self, p):
+        self._ensure_view()
+        (w, h), (cw, ch) = self.view, self.cap
+        return [round(p['x'] * w / cw), round(p['y'] * h / ch)]
+
+    # -- pointer + buttons
+    def pointer_dev(self):
+        if not self.abs_tried:
+            self.abs_tried = True
+            self.abs = make_abs_pointer()
+        return self.abs
+
+    def _abs_target(self, cx, cy):
+        """Capture pixel -> (absolute-device pixel, absolute-device span): KWin maps the device onto the whole workspace."""
+        outs = outputs()
+        cw, ch = self.cap
+        if len(outs) <= 1: return (cx, cy), (cw, ch)
+        bx0, by0 = min(o[0] for o in outs), min(o[1] for o in outs)
+        bw, bh = max(o[0] + o[2] for o in outs) - bx0, max(o[1] + o[3] for o in outs) - by0
+        ox, oy, ow, oh = (outs[0] if self.backend == 'kwin-screencast-pipewire' else (bx0, by0, bw, bh))
+        lx, ly = ox + cx * ow / cw, oy + cy * oh / ch
+        return (lx - bx0, ly - by0), (bw, bh)
+
+    def move(self, xy, name='coordinate'):
+        cx, cy = self.to_cap(xy, name)
+        dev = self.pointer_dev()
+        if dev is None:
+            r = self.worker.call('move', x=cx, y=cy)
+            if r.get('verified') is False: raise ToolError(f'pointer did not reach {list(xy)}')
+            return r
+        (ax, ay), span = self._abs_target(cx, cy)
+        dev.move(ax, ay, *span)
+        self._last_target = (cx, cy)
+        return {'driver': 'abs-uinput', 'target': [cx, cy]}
+
+    def glide(self, xy, name='coordinate', steps=12):
+        """Move in small steps (drags need intermediate motion events to pass the drag threshold)."""
+        dev = self.pointer_dev()
+        if dev is None or self.cap is None: return self.move(xy, name)
+        cx, cy = self.to_cap(xy, name)
+        try:
+            p = self.worker.call('pointer', timeout=3)
+            sx, sy = p['x'], p['y']                     # io-worker answers in capture pixels
+        except ToolError:
+            sx, sy = getattr(self, '_last_target', (cx, cy))
+        for i in range(1, steps + 1):
+            self._interrupt()
+            (ax, ay), span = self._abs_target(sx + (cx - sx) * i / steps, sy + (cy - sy) * i / steps)
+            dev.move(ax, ay, *span); time.sleep(0.02)
+        self._last_target = (cx, cy)
+        return {'driver': 'abs-uinput', 'target': [cx, cy]}
+
+    def btn(self, name, down, delay=0.0):
+        dev = self.pointer_dev()
+        if dev is not None: dev.button(BTN[name], down)
+        else: self.ui.key(BTN[name], down, 0)
+        if delay: time.sleep(delay)
+
+    def _interrupt(self):
+        """Inside an MCP action: stop at once when the owner pauses or grabs a modifier key."""
+        if not self.guarded: return
+        if PAUSE_FILE.exists(): raise ToolError('PAUSED by the owner in the middle of this action; it stopped here. ' + PAUSED_MSG)
+        self.ticks += 1
+        if self.ticks % 8 == 0:
+            held = {d: c for d, c in self.modwatch.held().items() if d != 'ydotoold virtual device'}
+            if held: raise ToolError(f'stopped: the owner pressed {", ".join(held)} keys while this action was typing; '
+                                     'part of it may have been sent. Take a screenshot before continuing.')
+
+    def _focus_ok(self, combo=None):
+        """Re-check KWin's active window right before keys go out (once per combo / text line), not once per action."""
+        if not self.guarded or not FOCUS_GUARD or FAKE: return
+        if combo is not None and self.switched and not global_combo(*combo):
+            raise ToolError('a window-switching combo (alt+Tab, meta+...) must be the last one in a key action; take a '
+                            'screenshot and send the rest in a new call. Keys before it were sent.')
+        why = focus_verdict(focused_window(), [combo] if combo is not None else [], outputs())
+        if why: raise ToolError(f'Keyboard input refused: {why}. Nothing more was sent.')
+        if combo is not None and global_combo(*combo): self.switched = True
+
+    def _pause_watch(self):
+        """Between actions too: the moment the pause file appears, let go of every held button and key."""
+        while True:
+            time.sleep(0.2)
+            try:
+                if not PAUSE_FILE.exists() or not (self.held or (self.kbd and self.kbd.down)): continue
+                if not self.action_lock.acquire(blocking=False): continue      # a running action stops by itself
+                try:
+                    for name in list(self.held):
+                        self.btn(name, False); self.held.discard(name)
+                    self.last_release = time.monotonic()
+                    if self.kbd: self.kbd.release_all()
+                finally:
+                    self.action_lock.release()
+            except Exception as ex:
+                log('pause watch:', ex)
+
+    def keyboard(self):
+        if not self.kbd_tried:
+            self.kbd_tried = True
+            self.kbd = make_key_device()
+        return self.kbd
+
+    def k(self, code, down, delay=None):
+        d = KEY_DELAY if delay is None else delay
+        dev = self.keyboard()
+        if dev is not None: dev.key(code, down, d)
+        else: self.ui.key(code, down, max(d, 0.006) if d else 0)
+
+    def mods_down(self, text):
+        mods = []
+        for p in (text or '').replace(' ', '').split('+'):
+            if not p: continue
+            code = MOD.get(p.lower())
+            if code is None: raise ToolError(f'"{p}" is not a modifier (click/scroll text accepts modifiers like shift, ctrl, alt, super)')
+            mods.append(code)
+        try:
+            for c in mods: self.k(c, True)
+        except Exception:
+            self.mods_up(mods); raise
+        return mods
+
+    def mods_up(self, mods):
+        for c in reversed(mods): self.k(c, False)
+
+    def fresh_press(self):
+        """Wait until a new press cannot be taken as part of the previous action's click sequence."""
+        wait = self.last_release + CLICK_GAP - time.monotonic()
+        if wait > 0: time.sleep(wait)
+
+    def click(self, button, count=1, coordinate=None, text=None):
+        self.fresh_press()
+        if coordinate is not None: self.move(coordinate)
+        mods = self.mods_down(text)
+        try:
+            time.sleep(0.03)
+            for i in range(count):
+                self._interrupt()
+                self.btn(button, True, 0.035); self.btn(button, False)
+                if i + 1 < count: time.sleep(0.07)
+        finally:
+            self.last_release = time.monotonic()
+            self.mods_up(mods)
+
+    def scroll(self, coordinate, direction, amount, text=None):
+        if direction not in ('up', 'down', 'left', 'right'): raise ToolError('scroll_direction must be up, down, left or right')
+        amount = max(1, min(50, int(amount or 3)))
+        if coordinate is not None: self.move(coordinate)
+        code, val = {'up': (REL_WHEEL, 1), 'down': (REL_WHEEL, -1), 'left': (REL_HWHEEL, -1), 'right': (REL_HWHEEL, 1)}[direction]
+        mods = self.mods_down(text)
+        try:
+            dev = self.pointer_dev()
+            for _ in range(amount):
+                self._interrupt()
+                (dev.wheel if dev is not None else self.ui.wheel)(code, val); time.sleep(0.03)
+        finally:
+            self.mods_up(mods)
+
+    # -- keyboard
+    def key(self, spec):
+        combos = spec.split()
+        if not combos: raise ToolError('key needs text, e.g. "ctrl+l", "Return", "alt+Tab"')
+        parsed = [parse_combo(c) for c in combos]          # validate everything before sending anything
+        for (mods, code), c in zip(parsed, combos): check_combo(mods, code, c)
+        if self.keyboard() is None:
+            for c in SAFE_RELEASE: self.ui.key(c, False, 0)      # shared ydotoold device: clear stale modifiers
+        for mods, code in parsed:
+            self._interrupt()
+            self._focus_ok((mods, code))
+            keys = mods + ([code] if code is not None else [])
+            try:
+                for c in keys: self.k(c, True)
+            finally:
+                for c in reversed(keys): self.k(c, False)
+            time.sleep(0.03)
+
+    def hold_key(self, spec, duration):
+        mods, code = parse_combo(spec)
+        check_combo(mods, code, spec)
+        keys = mods + ([code] if code is not None else [])
+        duration = max(0.0, min(10.0, float(duration or 0.5)))
+        self._focus_ok((mods, code))
+        try:
+            for c in keys: self.k(c, True)
+            end = time.monotonic() + duration
+            while time.monotonic() < end:
+                self._interrupt()
+                time.sleep(min(0.05, max(0.0, end - time.monotonic())))
+        finally:
+            for c in reversed(keys): self.k(c, False)
+
+    @staticmethod
+    def _capslock_on():
+        for f in pathlib.Path('/sys/class/leds').glob('*::capslock'):
+            try:
+                if (f / 'brightness').read_text().strip() != '0': return True
+            except OSError: pass
+        return False
+
+    def _send_events(self, events, abort=None):
+        if self.keyboard() is None:
+            for c in SAFE_RELEASE: self.ui.key(c, False, 0)
+        try:
+            for code, val in events:
+                if val == 1:                                       # check before presses only: releases always go out
+                    self._interrupt()
+                    if abort is not None and abort(): raise Interrupted('typing interrupted')
+                self.k(code, val == 1)
+        finally:
+            if self.kbd: self.kbd.release_all()             # never leave a key down, whatever happened mid-way
+            else:
+                for c in SAFE_RELEASE: self.ui.key(c, False, 0)
+
+    def _type_segment(self, seg, abort=None):
+        """Type one line of text: characters the layout can produce as native key events (exact on TR-Q, no clipboard),
+        runs of the others (emoji, other scripts) through the clipboard."""
+        if FAKE:
+            fake_log({'type': seg}); return {'fake'}
+        if self._capslock_on(): raise ToolError('Caps Lock is on, nothing was typed. Press key "Caps_Lock" first, then type again.')
+        events, missing = plan_text(seg)
+        if not missing:
+            self._send_events(events, abort); return {'native-keycode'}
+        methods, miss = set(), set(missing)
+        for is_missing, chars in itertools.groupby(seg, key=lambda c: c in miss):
+            run = ''.join(chars)
+            if is_missing:
+                if abort is not None and abort(): raise Interrupted('typing interrupted')
+                self._interrupt()
+                methods.add(self._paste(run))
+            else:
+                ev, _ = plan_text(run); self._send_events(ev, abort); methods.add('native-keycode')
+        return methods
+
+    def _paste(self, seg):
+        """Characters that are not on the layout: put the text on the clipboard AND the primary selection, paste with
+        Shift+Insert (works in terminals too, where Ctrl+V does not), restore both."""
+        def get(primary):
+            """(mime, bytes) of what the selection holds, 'secret', or None (empty / unreadable)."""
+            flag = ['--primary'] if primary else []
+            try:
+                r = subprocess.run(['wl-paste', '--list-types'] + flag, capture_output=True, text=True, timeout=2)
+                types = [t.strip() for t in r.stdout.splitlines() if t.strip()] if r.returncode == 0 else []
+                if not types: return None
+                if 'x-kde-passwordManagerHint' in types: return 'secret'   # restoring would drop the hint: Klipper records it
+                pick = (next((t for t in types if t.startswith('image/')), None)
+                        or ('text/uri-list' if 'text/uri-list' in types else None)
+                        or next((t for t in ('text/plain;charset=utf-8', 'UTF8_STRING', 'text/plain', 'STRING', 'TEXT')
+                                 if t in types), None) or types[0])
+                r = subprocess.run(['wl-paste', '-n', '--type', pick] + flag, capture_output=True, timeout=3)
+                return (pick, r.stdout) if r.returncode == 0 else None
+            except (OSError, subprocess.SubprocessError):
+                return None
+        old = {pr: get(pr) for pr in (False, True)}
+        try:
+            for pr in (False, True):
+                subprocess.run(['wl-copy'] + (['--primary'] if pr else []), input=seg.encode(), timeout=3, check=True)
+            time.sleep(0.12)
+            for c in (42, 110): self.k(c, True)                   # Shift+Insert, below the per-combo focus check
+            for c in (110, 42): self.k(c, False)
+            time.sleep(1.0)    # slow apps read the clipboard late; restoring too early would paste the old contents
+        finally:
+            for pr, data in old.items():
+                try:
+                    flag = ['--primary'] if pr else []
+                    if isinstance(data, tuple): subprocess.run(['wl-copy', '--type', data[0]] + flag, input=data[1], timeout=3)
+                    else: subprocess.run(['wl-copy', '--clear'] + flag, timeout=3)
+                except (OSError, subprocess.SubprocessError) as ex:
+                    log('clipboard restore failed:', ex)
+        return 'clipboard-paste'
+
+    def type_text(self, text, abort=None):
+        methods = set()
+        for seg in re.split(r'(\r\n|\n|\r|\t)', text):
+            if not seg: continue
+            special = {'\r\n': 28, '\n': 28, '\r': 28, '\t': 15}.get(seg)
+            self._interrupt()
+            self._focus_ok(([], special) if special else None)  # an Enter may have moved focus: check every line
+            if special:
+                if abort is not None and abort(): raise Interrupted('typing interrupted')
+                self.k(special, True); self.k(special, False); methods.add('enter-key' if special == 28 else 'tab-key')
+            else:
+                methods |= self._type_segment(seg, abort)
+            time.sleep(0.01)
+        return sorted(methods)
+
+    # -- zoom
+    def zoom(self, region):
+        if not (isinstance(region, (list, tuple)) and len(region) == 4): raise ToolError('region must be [x1, y1, x2, y2] in screenshot coordinates')
+        self._ensure_view()
+        x1, y1 = self.to_cap(region[:2], 'region start')
+        (w, h), (cw, ch) = self.view, self.cap
+        x2 = min(cw, round(float(region[2]) * cw / w)); y2 = min(ch, round(float(region[3]) * ch / h))
+        if x2 - x1 < 4 or y2 - y1 < 4: raise ToolError('zoom region is too small')
+        _, im = self._grab()
+        if im.size != (cw, ch): raise ToolError('screen size changed; take a new screenshot')
+        crop = im.crop((x1, y1, x2, y2))
+        zw, zh = self._fit(crop.width, crop.height, upscale=2.0)
+        from PIL import Image
+        crop = crop.resize((zw, zh), Image.LANCZOS)
+        data, mime = self._encode(crop)
+        return [{'type': 'text', 'text': f'Zoom of {list(region)} shown at {zw}x{zh}. View only: actions still use full-screenshot coordinates.'},
+                {'type': 'image', 'data': base64.b64encode(data).decode(), 'mimeType': mime}]
+
+    # -- dispatcher
+    def run(self, a):
+        action = a.get('action')
+        if action not in ACTIONS: raise ToolError(f'unknown action "{action}"; one of: {", ".join(ACTIONS)}')
+        coord, text = a.get('coordinate'), a.get('text')
+        if action == 'left_mouse_up' and PAUSE_FILE.exists():          # letting go is always allowed
+            with self.action_lock:
+                self.btn('left', False); self.held.discard('left'); self.last_release = time.monotonic()
+            return [{'type': 'text', 'text': 'Released the left button. ' + PAUSED_MSG}]
+        if action in INPUT_ACTIONS:
+            if PAUSE_FILE.exists(): raise ToolError(PAUSED_MSG)
+            if action == 'left_click_drag':                                 # validate both ends before pressing anything
+                self.to_cap(a.get('start_coordinate'), 'start_coordinate'); self.to_cap(coord, 'coordinate')
+            if action in ('type', 'key', 'hold_key') and FOCUS_GUARD and not FAKE:
+                combos = []
+                if action != 'type' and isinstance(text, str):
+                    combos = [parse_combo(c) for c in text.split()]
+                    for (m, c), spec in zip(combos, text.split()): check_combo(m, c, spec)
+                why = focus_verdict(focused_window(), combos, outputs())
+                if why: raise ToolError(f'Keyboard input refused: {why}. Nothing was sent.')
+            self._owner_modifiers_check()
+            self._notify_driving()
+            try: HEARTBEAT.touch()
+            except OSError: pass
+        with self.action_lock:
+            if action in INPUT_ACTIONS: self._lock()
+            self.guarded = action in INPUT_ACTIONS
+            self.switched = False
+            try:
+                return self._run(action, a, coord, text)
+            finally:
+                self.guarded = False
+                if self.kbd and action in INPUT_ACTIONS: self.kbd.release_all()     # no key outlives its action
+                self._unlock()
+
+    def _run(self, action, a, coord, text):
+        shot = a.get('screenshot', action not in ('screenshot', 'zoom', 'cursor_position'))
+        info = action
+        if action == 'screenshot':
+            return self.screenshot()
+        if action == 'zoom':
+            return self.zoom(a.get('region'))
+        if action == 'cursor_position':
+            try:
+                p = self.to_view(self.worker.call('pointer', timeout=6))
+                return [{'type': 'text', 'text': f'Cursor at {p} (screenshot coordinates).'}]
+            except ToolError as ex:
+                last = getattr(self, '_last_target', None)
+                if last is None:
+                    kwin_gone = 'ServiceUnknown' in str(ex) or 'not activatable' in str(ex)
+                    raise ToolError('the cursor position is unknown: ' + (
+                        'KWin is not reachable on the session bus, so there is no live cursor telemetry (log out '
+                        'and back in)' if kwin_gone else f'cursor telemetry failed ({str(ex)[:80]})') +
+                        '. Clicks still land exactly on the coordinates you give; after the first move this reports '
+                        'where n4-computer put the pointer.') from None
+                p = self.to_view({'x': last[0], 'y': last[1]})
+                return [{'type': 'text', 'text': f'Cursor at {p} (screenshot coordinates): where n4-computer last put it; '
+                                                 f'live cursor telemetry is unavailable ({str(ex)[:80]}).'}]
+        if action == 'wait':
+            time.sleep(max(0.0, min(30.0, float(a.get('duration') or 1.0))))
+        elif action in ('left_click', 'right_click', 'middle_click'):
+            self.click(action.split('_')[0], 1, coord, text)
+        elif action == 'double_click':
+            self.click('left', 2, coord, text)
+        elif action == 'triple_click':
+            self.click('left', 3, coord, text)
+        elif action == 'mouse_move':
+            if coord is None: raise ToolError('mouse_move needs coordinate')
+            self.glide(coord) if self.held else self.move(coord)     # with a button down, move in steps so drags register
+        elif action == 'left_mouse_down':
+            self.fresh_press()
+            if coord is not None: self.move(coord)
+            self.btn('left', True); self.held.add('left')
+        elif action == 'left_mouse_up':
+            try:
+                if coord is not None: self.glide(coord) if 'left' in self.held else self.move(coord)
+            finally:
+                self.btn('left', False); self.held.discard('left'); self.last_release = time.monotonic()
+        elif action == 'left_click_drag':
+            start = a.get('start_coordinate')
+            if start is None or coord is None: raise ToolError('left_click_drag needs start_coordinate and coordinate')
+            self.fresh_press()
+            self.move(start, 'start_coordinate'); time.sleep(0.05)
+            self.btn('left', True, 0.08)
+            try:
+                self.glide(coord)
+                time.sleep(0.08)
+            finally:
+                self.btn('left', False); self.last_release = time.monotonic()
+        elif action == 'scroll':
+            self.scroll(coord, a.get('scroll_direction') or 'down', a.get('scroll_amount') or 3, text)
+            info = f'scroll {a.get("scroll_direction") or "down"} x{a.get("scroll_amount") or 3}'
+        elif action == 'type':
+            if not isinstance(text, str) or text == '': raise ToolError('type needs non-empty text')
+            info = f'typed {len(text)} chars via {"+".join(self.type_text(text))}'
+        elif action == 'key':
+            if not isinstance(text, str): raise ToolError('key needs text, e.g. "ctrl+l"')
+            rep = max(1, min(100, int(a.get('repeat') or 1)))
+            for _ in range(rep):
+                self._interrupt()
+                self.key(text)
+            info = f'key {text}' + (f' x{rep}' if rep > 1 else '')
+        elif action == 'hold_key':
+            if not isinstance(text, str): raise ToolError('hold_key needs text')
+            self.hold_key(text, a.get('duration')); info = f'held {text}'
+        if action in INPUT_ACTIONS: self.last_input = time.time()
+        out = [{'type': 'text', 'text': f'OK: {info}.'}]
+        self._unlock()
+        self.guarded = False
+        if shot:
+            time.sleep(SETTLE)
+            try:
+                out += self.screenshot()
+            except Exception as ex:                  # the action itself ran: never report it as failed (no retry, no doubles)
+                out[0]['text'] += f' (The follow-up screenshot failed: {str(ex)[:120]}. Call screenshot before the next action.)'
+        return out
+
+    def _notify_driving(self):
+        if FAKE or time.time() - self.last_input < NOTIFY_IDLE_S: return
+        try:
+            how = ('üç kez Esc, Meta+Alt+Esc ya da `n4-computer pause`' if (RUNTIME / 'n4-dikte.sock').exists()
+                   else '`n4-computer pause`')
+            subprocess.Popen(['notify-send', '-a', 'Claude', '-i', 'input-mouse', '-u', 'low', '-t', '4000', '-e',
+                              'Claude bilgisayarı kullanıyor', f'Durdurmak için: {how}'],
+                             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        except OSError:
+            pass
+
+    MOD_NAMES = {29: 'Ctrl', 97: 'Right Ctrl', 42: 'Shift', 54: 'Right Shift', 56: 'Alt', 100: 'AltGr', 125: 'Meta', 126: 'Right Meta'}
+
+    def _owner_modifiers_check(self):
+        """Never inject while someone holds a modifier on a real keyboard (it would change what our keys do)."""
+        held = self.modwatch.held()
+        end = time.monotonic() + 1.5
+        while True:
+            stuck = held.pop('ydotoold virtual device', None)
+            if stuck:                                            # left over on the shared ydotoold device: ours to clear
+                for c in stuck: self.ui.key(c, False, 0)
+            if not held or time.monotonic() > end: break
+            time.sleep(0.05); held = self.modwatch.held()
+        if held:
+            desc = '; '.join(f'{"+".join(self.MOD_NAMES.get(c, str(c)) for c in cs)} on "{d}"' for d, cs in held.items())
+            raise ToolError(f'the owner is holding {desc}; nothing was sent (it would change what the keys do). Try again in a moment.')
+
+    def _lock(self):
+        """Hold New4's pointer lock while acting, so a New4 Fabric move cannot interleave with ours."""
+        if FAKE or self.lockf is not None or self.pointer_dev() is None: return
+        try: f = open(POINTER_LOCK, 'a')
+        except OSError: return
+        end = time.monotonic() + 3
+        while True:
+            try:
+                fcntl.flock(f, fcntl.LOCK_EX | fcntl.LOCK_NB); self.lockf = f; return
+            except BlockingIOError:
+                if time.monotonic() > end:
+                    f.close(); raise ToolError('another New4 driver (Fabric) is moving the pointer right now; nothing was sent, retry')
+                time.sleep(0.05)
+
+    def _unlock(self):
+        if self.lockf is not None:
+            try: fcntl.flock(self.lockf, fcntl.LOCK_UN); self.lockf.close()
+            except OSError: pass
+            self.lockf = None
+
+    def release_all(self):
+        for name in list(self.held):
+            try: self.btn(name, False)
+            except Exception: pass
+        self.held.clear()
+        if self.kbd: self.kbd.close()
+        if self.abs: self.abs.close()
+        self._unlock()
+
+
+# ---------------------------------------------------------------- MCP plumbing
+XY = {'type': 'array', 'items': {'type': 'number'}, 'minItems': 2, 'maxItems': 2}
+MODS = {'type': 'string', 'description': "modifier keys held during the action, joined with '+': shift, ctrl, alt, super"}
+_COORD = 'Pixel [x, y] in the most recent screenshot.'
+_AFTER = ' Returns a fresh screenshot.'
+
+
+def _tool(name, desc, props=None, required=(), read_only=False):
+    return {'name': name, 'description': desc,
+            'inputSchema': {'type': 'object', 'properties': props or {}, 'required': list(required)},
+            'annotations': {'readOnlyHint': read_only, 'destructiveHint': not read_only, 'openWorldHint': True}}
+
+
+TOOLS = [
+    _tool('screenshot', "Capture the owner's Linux desktop (KDE Plasma, Wayland). Start here; all coordinates refer to the latest screenshot.", read_only=True),
+    _tool('zoom', 'Enlarged view of a region, for reading small text. View only: actions keep using screenshot coordinates.',
+          {'region': {'type': 'array', 'items': {'type': 'number'}, 'minItems': 4, 'maxItems': 4, 'description': '[x0, y0, x1, y1] in screenshot pixels'}},
+          ['region'], read_only=True),
+    *[_tool(n, f'{d} at coordinate (or at the current pointer position if omitted).{_AFTER}',
+            {'coordinate': {**XY, 'description': _COORD}, 'text': MODS})
+      for n, d in (('left_click', 'Left click'), ('right_click', 'Right click'), ('middle_click', 'Middle click'),
+                   ('double_click', 'Double click'), ('triple_click', 'Triple click (select a line)'))],
+    _tool('left_click_drag', f'Press the left button at start_coordinate, drag to coordinate, release.{_AFTER}',
+          {'start_coordinate': {**XY, 'description': _COORD}, 'coordinate': {**XY, 'description': _COORD}}, ['start_coordinate', 'coordinate']),
+    _tool('mouse_move', f'Move the pointer.{_AFTER}', {'coordinate': {**XY, 'description': _COORD}}, ['coordinate']),
+    _tool('left_mouse_down', 'Press and hold the left button (use mouse_move, then left_mouse_up, for custom drags).', {'coordinate': {**XY, 'description': _COORD}}),
+    _tool('left_mouse_up', f'Release the left button.{_AFTER}', {'coordinate': {**XY, 'description': _COORD}}),
+    _tool('cursor_position', 'Current pointer position in screenshot pixels.', read_only=True),
+    _tool('scroll', f'Scroll the wheel at coordinate.{_AFTER}',
+          {'coordinate': {**XY, 'description': _COORD}, 'scroll_direction': {'type': 'string', 'enum': ['up', 'down', 'left', 'right']},
+           'scroll_amount': {'type': 'integer', 'minimum': 1, 'maximum': 50, 'description': 'wheel notches'}, 'text': MODS},
+          ['scroll_direction', 'scroll_amount']),
+    _tool('type', 'Type text into the focused window through the active keyboard layout (Turkish Q here; any Unicode text works, '
+          f'characters that are not on the layout are pasted). Newlines press Enter, tabs press Tab.{_AFTER}',
+          {'text': {'type': 'string'}}, ['text']),
+    _tool('key', "Press a key or combo, xdotool style: 'Return', 'Escape', 'ctrl+l', 'alt+Tab', 'ctrl+shift+t', 'super', 'F5', "
+          f"'Page_Down'. Several combos may be separated by spaces.{_AFTER}",
+          {'text': {'type': 'string'}, 'repeat': {'type': 'integer', 'minimum': 1, 'maximum': 100}}, ['text']),
+    _tool('hold_key', f'Hold a key or combo for duration seconds (max 10).{_AFTER}',
+          {'text': {'type': 'string'}, 'duration': {'type': 'number', 'minimum': 0, 'maximum': 10}}, ['text', 'duration']),
+    _tool('wait', f'Wait duration seconds (max 30).{_AFTER}', {'duration': {'type': 'number', 'minimum': 0, 'maximum': 30}}, ['duration']),
+]
+TOOL_NAMES = {t['name'] for t in TOOLS}
+INSTRUCTIONS = ("n4-computer drives the owner's real Linux desktop (KDE Plasma, Wayland) with screenshots, mouse and keyboard, "
+                "with the same tools as Anthropic's computer use toolset. Take a screenshot before acting and after anything that changes the screen. "
+                "The owner can pause you at any time; a PAUSED error means stop and ask. Never type passwords or secrets unless "
+                "the owner explicitly provides them for that purpose.")
+
+COMPUTER = None
+
+
+def call_tool(params):
+    global COMPUTER
+    name, args = params.get('name'), params.get('arguments') or {}
+    if name not in TOOL_NAMES:
+        return {'content': [{'type': 'text', 'text': f'Error: unknown tool {name}'}], 'isError': True}
+    args = {**args, 'action': name}
+    if COMPUTER is None: COMPUTER = Computer()
+    t0 = time.monotonic(); err = None
+    try:
+        content = COMPUTER.run(args)
+        return {'content': content, 'isError': False}
+    except ToolError as e:
+        err = str(e)
+        return {'content': [{'type': 'text', 'text': f'Error: {err}'}], 'isError': True}
+    except Exception as e:                                       # never kill the server on one bad call
+        err = f'{type(e).__name__}: {e}'
+        return {'content': [{'type': 'text', 'text': f'Error: {err}'}], 'isError': True}
+    finally:
+        audit(args, err, t0)
+
+
+def audit(args, err, t0):
+    try:
+        STATE_DIR.mkdir(parents=True, exist_ok=True)
+        rec = {'ts': round(time.time(), 3), 'action': args.get('action'), 'ms': round((time.monotonic() - t0) * 1000)}
+        for k in ('coordinate', 'start_coordinate', 'scroll_direction', 'scroll_amount', 'region', 'duration'):
+            if k in args: rec[k] = args[k]
+        if 'text' in args:
+            rec['text_len' if args.get('action') == 'type' else 'text'] = len(args['text']) if args.get('action') == 'type' else args['text']
+        rec['ok'] = err is None
+        if err: rec['error'] = err[:300]
+        with open(STATE_DIR / 'actions.jsonl', 'a') as f: f.write(json.dumps(rec, ensure_ascii=False) + '\n')
+    except OSError:
+        pass
+
+
+def handle(msg):
+    if not isinstance(msg, dict):
+        return {'jsonrpc': '2.0', 'id': None, 'error': {'code': -32600, 'message': 'invalid request: expected a JSON object'}}
+    mid, method, params = msg.get('id'), msg.get('method'), msg.get('params') or {}
+    if not isinstance(params, dict): params = {}
+    if method is None or mid is None: return None              # responses / notifications
+    try:
+        if method == 'initialize':
+            want = params.get('protocolVersion')
+            result = {'protocolVersion': want if want in PROTOCOLS else PROTOCOLS[-1],
+                      'capabilities': {'tools': {'listChanged': False}},
+                      'serverInfo': {'name': 'n4-computer', 'title': 'New4 Linux Computer Use', 'version': VERSION},
+                      'instructions': INSTRUCTIONS}
+        elif method == 'ping': result = {}
+        elif method == 'tools/list': result = {'tools': TOOLS}
+        elif method == 'tools/call': result = call_tool(params)
+        elif method == 'resources/list': result = {'resources': []}
+        elif method == 'resources/templates/list': result = {'resourceTemplates': []}
+        elif method == 'prompts/list': result = {'prompts': []}
+        else: return {'jsonrpc': '2.0', 'id': mid, 'error': {'code': -32601, 'message': f'method not found: {method}'}}
+        return {'jsonrpc': '2.0', 'id': mid, 'result': result}
+    except Exception as e:
+        return {'jsonrpc': '2.0', 'id': mid, 'error': {'code': -32603, 'message': str(e)[:500]}}
+
+
+def _bye(signum, _frame):
+    raise SystemExit(0)                                         # unwinds through serve()'s finally: everything released
+
+
+def serve():
+    out = sys.stdout
+    sys.stdout = sys.stderr                                     # nothing but JSON-RPC may reach the real stdout
+    for sg in (signal.SIGTERM, signal.SIGHUP):                  # Claude Desktop: SIGTERM, then SIGKILL 2 s later
+        signal.signal(sg, _bye)
+    try:
+        for raw in sys.stdin.buffer:
+            if not raw.strip(): continue
+            try: msg = json.loads(raw)
+            except ValueError:
+                out.write(json.dumps({'jsonrpc': '2.0', 'id': None, 'error': {'code': -32700, 'message': 'parse error'}}) + '\n'); out.flush(); continue
+            replies = [handle(m) for m in msg] if isinstance(msg, list) else [handle(msg)]
+            for r in replies:
+                if r is not None: out.write(json.dumps(r, ensure_ascii=False) + '\n')
+            out.flush()
+    finally:
+        if COMPUTER: COMPUTER.release_all()
+
+
+def cli(cmd):
+    if cmd in ('pause', 'resume', 'toggle'):
+        paused = PAUSE_FILE.exists()
+        want = {'pause': True, 'resume': False, 'toggle': not paused}[cmd]
+        if want: PAUSE_FILE.write_text(str(time.time()))
+        else: PAUSE_FILE.unlink(missing_ok=True)
+        msg = 'Claude bilgisayar kontrolü DURDURULDU' if want else 'Claude bilgisayar kontrolü tekrar açık'
+        subprocess.run(['notify-send', '-a', 'Claude', '-i', 'media-playback-pause' if want else 'media-playback-start', '-t', '3000', '-e', msg],
+                       stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        print('paused' if want else 'active'); return 0
+    if cmd == 'status':
+        print(json.dumps({'paused': PAUSE_FILE.exists(), 'ydotoold_socket': os.path.exists(YDOTOOL_SOCKET),
+                          'io_worker': os.path.exists(IO_WORKER), 'typer': os.path.exists(TYPER), 'version': VERSION})); return 0
+    print(__doc__); return 2
+
+
+if __name__ == '__main__':
+    if len(sys.argv) > 1 and sys.argv[1] not in ('mcp', 'serve'):
+        sys.exit(cli(sys.argv[1]))
+    serve()
